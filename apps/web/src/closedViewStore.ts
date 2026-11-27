@@ -91,6 +91,13 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
         (surface.title === null || typeof surface.title === "string") &&
         decodeLinkedThreadSurface(surface)?.id === surface.id
       );
+    case "plugin":
+      return (
+        typeof surface.pluginId === "string" &&
+        surface.pluginId.trim().length > 0 &&
+        surface.id === `plugin:${surface.pluginId}` &&
+        (surface.title === undefined || typeof surface.title === "string")
+      );
     case "pull-request":
       return (
         typeof surface.projectId === "string" &&

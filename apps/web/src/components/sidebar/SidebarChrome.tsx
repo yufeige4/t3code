@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  PuzzleIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -42,6 +48,7 @@ import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
+import { usePanelPlugins } from "../panelPlugins/usePanelPlugins";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -235,6 +242,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   });
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
+  const { plugins: panelPlugins } = usePanelPlugins();
+  const sidebarPlugins = panelPlugins.filter((plugin) => plugin.slots.includes("sidebar"));
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -305,6 +314,20 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             label={gt("Usage")}
             onClick={handleUsageClick}
           />
+          {sidebarPlugins.map((plugin) => (
+            <SidebarUtilityItem
+              key={plugin.id}
+              icon={<PuzzleIcon />}
+              label={plugin.title}
+              onClick={() => {
+                closeMobileSidebar();
+                void navigate({
+                  to: "/plugins/$pluginId",
+                  params: { pluginId: plugin.id },
+                });
+              }}
+            />
+          ))}
         </>
       )}
       <SidebarThreadUndoNotice />

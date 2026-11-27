@@ -52,6 +52,7 @@ import {
   Globe2,
   MessagesSquare,
   Plus,
+  PuzzleIcon,
   TerminalSquare,
   Volume2Icon,
   VolumeOffIcon,
@@ -116,6 +117,7 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { observeResize } from "~/lib/observeResize";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
+import { usePanelPlugins } from "./panelPlugins/usePanelPlugins";
 
 export interface RightPanelTabsProps {
   mode: PreviewPanelMode;
@@ -160,6 +162,8 @@ export interface RightPanelTabsProps {
   onAddDevice: () => void;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
+  /** Optional handler to open a right-panel plugin tab. */
+  onAddPlugin?: ((pluginId: string, title?: string) => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -631,6 +635,8 @@ function surfaceTitle(
         surface,
         resolve(msg("Thread on {label}", { label: surface.label })),
       );
+    case "plugin":
+      return surface.title ?? surface.pluginId;
     case "preview": {
       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
       if (!snapshot || snapshot.navStatus._tag === "Idle") return resolve(msg("Browser"));
@@ -725,6 +731,8 @@ function SurfaceIcon({
       return <SideChatTabIcon environmentId={environmentId} threadId={surface.threadId} />;
     case "linked-thread":
       return <MessagesSquare className="size-3 shrink-0" />;
+    case "plugin":
+      return <PuzzleIcon className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
         <AppleIcon className="size-3 shrink-0" />
@@ -1126,6 +1134,10 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
   const gt = useGT();
   const messages = useMessages();
   const focusedSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
+  const { plugins: panelPlugins } = usePanelPlugins();
+  const rightPanelPlugins = props.onAddPlugin
+    ? panelPlugins.filter((plugin) => plugin.slots.includes("right-panel"))
+    : [];
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
   const browserProfiles = useBrowserDefaults().profiles;
   const { resolvedTheme } = useTheme();
@@ -1621,6 +1633,15 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                       </SurfaceMenuItem>
                     );
                   })}
+                  {rightPanelPlugins.map((plugin) => (
+                    <MenuItem
+                      key={`plugin:${plugin.id}`}
+                      onClick={() => props.onAddPlugin?.(plugin.id, plugin.title)}
+                    >
+                      <PuzzleIcon />
+                      <span className="min-w-0 truncate">{plugin.title}</span>
+                    </MenuItem>
+                  ))}
                 </MenuPopup>
               </Menu>
             ) : null}

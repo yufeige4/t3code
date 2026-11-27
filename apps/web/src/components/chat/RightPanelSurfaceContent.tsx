@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { T, useGT } from "gt-react";
 import type {
   EditorId,
   EnvironmentId,
@@ -11,7 +11,10 @@ import type {
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { useNavigate } from "@tanstack/react-router";
 import { lazy, Suspense } from "react";
+import { PluginPanelHost } from "../panelPlugins/PluginPanelHost";
+import { usePanelPlugins } from "../panelPlugins/usePanelPlugins";
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
@@ -252,6 +255,17 @@ export function RightPanelSurfaceContent(props: {
           visible={visible && props.activeSurfaceId === surface.id}
         />
       );
+    case "plugin":
+      return (
+        <RightPanelPluginSurface
+          key={surface.id}
+          pluginId={surface.pluginId}
+          threadRef={threadRef}
+          environmentId={props.environmentId}
+          workspaceRoot={props.files.workspaceRoot}
+          onOpenFile={props.files.onOpenFile}
+        />
+      );
     case "device":
       return (
         <Suspense fallback={null}>
@@ -307,4 +321,65 @@ export function RightPanelSurfaceContent(props: {
       );
     }
   }
+}
+
+function RightPanelPluginSurface({
+  pluginId,
+  threadRef,
+  environmentId,
+  workspaceRoot,
+  onOpenFile,
+}: {
+  readonly pluginId: string;
+  readonly threadRef: ScopedThreadRef;
+  readonly environmentId: EnvironmentId;
+  readonly workspaceRoot: string | undefined;
+  readonly onOpenFile: (relativePath: string) => void;
+}) {
+  const navigate = useNavigate();
+  const { plugins, environmentBoundary, loading } = usePanelPlugins();
+  const plugin = plugins.find((entry) => entry.id === pluginId) ?? null;
+
+  if (loading) {
+    return (
+      <div className="flex flex-1 items-center justify-center text-sm text-muted-foreground">
+        <T>Loading plugin…</T>
+      </div>
+    );
+  }
+
+  if (!plugin || !environmentBoundary) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center gap-1 px-4 text-center">
+        <p className="text-sm font-medium text-foreground">
+          <T>Plugin not found</T>
+        </p>
+        <p className="text-xs text-muted-foreground">{pluginId}</p>
+      </div>
+    );
+  }
+
+  return (
+    <PluginPanelHost
+      plugin={plugin}
+      environmentBoundary={environmentBoundary}
+      slot="right-panel"
+      workspaceRoot={workspaceRoot}
+      activeThreadId={threadRef.threadId}
+      activeEnvironmentId={environmentId}
+      onRevealFile={(relativePath, line) => {
+        if (line !== undefined) {
+          useRightPanelStore.getState().openFile(threadRef, relativePath, line);
+        } else {
+          onOpenFile(relativePath);
+        }
+      }}
+      onOpenThread={(targetEnvironmentId, targetThreadId) => {
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId: targetEnvironmentId, threadId: targetThreadId },
+        });
+      }}
+    />
+  );
 }

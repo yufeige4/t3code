@@ -32,6 +32,7 @@ const RIGHT_PANEL_KINDS = [
   "issue",
   "thread",
   "linked-thread",
+  "plugin",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -109,7 +110,8 @@ export type RightPanelSurface =
    */
   | ThreadSurface
   /** A linked environment's thread, read through `viaEnvironmentId`; it has no thread here. */
-  | LinkedThreadSurface;
+  | LinkedThreadSurface
+  | { id: `plugin:${string}`; kind: "plugin"; pluginId: string; title?: string };
 
 export type ThreadSurface = { id: `thread:${string}`; kind: "thread"; threadId: ThreadId };
 
@@ -187,12 +189,13 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "plugin"
     >,
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
   openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
   openLinkedThread: (ref: ScopedThreadRef, target: LinkedThreadTarget) => void;
+  openPlugin: (ref: ScopedThreadRef, pluginId: string, title?: string) => void;
   /** Records the title the linked environment gave, so the tab and a reopened one show it. */
   setLinkedThreadTitle: (ref: ScopedThreadRef, surfaceId: string, title: string) => void;
   openDevice: (ref: ScopedThreadRef, target: DeviceTabTarget, automatic?: boolean) => void;
@@ -261,7 +264,7 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "plugin"
     >,
   ) => void;
   setThreadPanelOpen: (
@@ -287,7 +290,14 @@ const DEFAULT_THREAD_PANEL_VISIBILITY: ThreadPanelVisibility = {
 const singletonSurface = (
   kind: Exclude<
     RightPanelKind,
-    "file" | "preview" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread"
+    | "file"
+    | "preview"
+    | "terminal"
+    | "pull-request"
+    | "issue"
+    | "thread"
+    | "linked-thread"
+    | "plugin"
   >,
 ): RightPanelSurface => {
   switch (kind) {
@@ -301,6 +311,16 @@ const singletonSurface = (
       return { id: "device", kind };
   }
 };
+
+const pluginSurface = (
+  pluginId: string,
+  title?: string,
+): Extract<RightPanelSurface, { kind: "plugin" }> => ({
+  id: `plugin:${pluginId}`,
+  kind: "plugin",
+  pluginId,
+  ...(title !== undefined && title.trim().length > 0 ? { title: title.trim() } : {}),
+});
 
 const browserSurface = (tabId: string | null): RightPanelSurface =>
   tabId
@@ -677,6 +697,16 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                         }),
                       ];
                     }
+                    if (surface.kind === "plugin") {
+                      if (
+                        typeof surface.pluginId !== "string" ||
+                        surface.pluginId.trim().length === 0 ||
+                        (surface.title !== undefined && typeof surface.title !== "string")
+                      ) {
+                        return [];
+                      }
+                      return [pluginSurface(surface.pluginId.trim(), surface.title)];
+                    }
                     if (surface.kind !== "terminal") return [surface];
                     if (
                       !("resourceId" in surface) ||
@@ -896,6 +926,30 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             };
           }),
         ),
+      openPlugin: (ref, pluginId, title) =>
+        set((state) => {
+          const trimmedId = pluginId.trim();
+          if (trimmedId.length === 0) return state;
+          return userAction(state, scopedThreadKey(ref), (current) => {
+            const surface = pluginSurface(trimmedId, title);
+            const next = upsertSurface(current, surface);
+            return {
+              ...next,
+              surfaces: next.surfaces.map((entry) =>
+                entry.id === surface.id && entry.kind === "plugin"
+                  ? {
+                      ...surface,
+                      ...(surface.title !== undefined
+                        ? { title: surface.title }
+                        : entry.title !== undefined
+                          ? { title: entry.title }
+                          : {}),
+                    }
+                  : entry,
+              ),
+            };
+          });
+        }),
       setLinkedThreadTitle: (ref, surfaceId, title) =>
         set((state) => {
           const threadKey = scopedThreadKey(rightPanelHostRef(ref));
