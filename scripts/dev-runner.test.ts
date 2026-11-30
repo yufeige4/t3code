@@ -555,6 +555,40 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
       }),
     );
 
+    it.effect("keeps paths that alias the live T3 home on the implicit dev home", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-dev-home-" });
+        const liveHome = path.join(home, ".t3");
+        const linkedHome = path.join(home, "linked-t3-home");
+        const separateHome = path.join(home, "separate-dev-home");
+        const windows = (yield* HostProcess.Platform) === "win32";
+        const homeFor = (t3Home: string) =>
+          createDevRunnerEnv({
+            ...devServerInput,
+            baseEnv: {},
+            serverOffset: 0,
+            webOffset: 0,
+            t3Home,
+          }).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.map((env) => env.T3CODE_HOME),
+          );
+
+        if (windows) {
+          assert.isUndefined(yield* homeFor(path.join(home, ".T3")));
+        }
+        yield* fs.makeDirectory(liveHome);
+        NodeFS.symlinkSync(liveHome, linkedHome, windows ? "junction" : "dir");
+        if (windows) {
+          assert.isUndefined(yield* homeFor(path.join(home, ".T3")));
+        }
+        assert.isUndefined(yield* homeFor(linkedHome));
+        assert.equal(yield* homeFor(separateHome), separateHome);
+      }),
+    );
+
     it.effect("rejects a specific non-loopback --host for browser dev modes", () => {
       const spawnerLayer = Layer.succeed(
         ChildProcessSpawner.ChildProcessSpawner,

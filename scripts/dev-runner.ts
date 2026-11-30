@@ -314,7 +314,11 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   host,
   port,
   devUrl,
-}: CreateDevRunnerEnvInput): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
+}: CreateDevRunnerEnvInput): Effect.fn.Return<
+  NodeJS.ProcessEnv,
+  never,
+  FileSystem.FileSystem | Path.Path
+> {
   const serverPort = port ?? BASE_SERVER_PORT + serverOffset;
   const webPort = BASE_WEB_PORT + webOffset;
   const configuredBaseDir = t3Home?.trim() || undefined;
@@ -330,9 +334,18 @@ export const createDevRunnerEnv = Effect.fn("dev-runner.createDevRunnerEnv")(fun
   };
 
   const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const liveBaseDir = path.join(yield* HostProcess.HomeDirectory, ".t3");
   // The server stores an explicit home's state in userdata, which for ~/.t3 is the live
   // install. Left implicit, dev state goes to ~/.t3/dev.
-  const isLiveHome = resolvedBaseDir === path.join(yield* HostProcess.HomeDirectory, ".t3");
+  const isLiveHome =
+    resolvedBaseDir === liveBaseDir ||
+    (configuredBaseDir !== undefined &&
+      (yield* Effect.zipWith(
+        fs.realPath(resolvedBaseDir),
+        fs.realPath(liveBaseDir),
+        (a, b) => a === b,
+      ).pipe(Effect.orElseSucceed(() => path.relative(liveBaseDir, resolvedBaseDir) === ""))));
   if (configuredBaseDir !== undefined && !isLiveHome) {
     output.T3CODE_HOME = resolvedBaseDir;
   } else {
