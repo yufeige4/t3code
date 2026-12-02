@@ -24,6 +24,21 @@ function forkTarballPatches(patchedDependencies) {
 
 module.exports = {
   hooks: {
+    // Windows still installs Linux x64 packages for WSL, but those packages also
+    // register `bin.rg` as an extensionless ELF. pnpm then points node_modules/.bin/rg
+    // at that file; cmd/PowerShell/Git Bash ShellExecute it and Windows shows Open With.
+    // Drop the Linux package's bin so .bin/rg comes from @cursor/sdk-win32-*.
+    readPackage(pkg) {
+      if (
+        // oxlint-disable-next-line t3code/no-global-process-runtime -- pnpm loads this file before any Effect runtime exists.
+        process.platform === "win32" &&
+        typeof pkg.name === "string" &&
+        pkg.name.startsWith("@cursor/sdk-linux-")
+      ) {
+        delete pkg.bin;
+      }
+      return pkg;
+    },
     updateConfig(config) {
       const forkPatches = forkTarballPatches(config.patchedDependencies);
       if (forkPatches.length > 0) {

@@ -1,4 +1,5 @@
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -24,6 +25,7 @@ import {
   serializeWorkerError,
 } from "./CursorAgentSdkWorkerProtocol.ts";
 import * as CursorSdk from "./CursorSdk.ts";
+import { applyCursorRipgrepEnv, resolveCursorRipgrepPath } from "./cursorRipgrepEnv.ts";
 import { runCursorTextGenerationInProcess } from "./textGeneration.ts";
 
 const CLOSE_GRACE = Duration.seconds(3);
@@ -601,6 +603,16 @@ export async function runCursorSdkWorker(
   platformLayer: Layer.Layer<FileSystem.FileSystem | Path.Path | Stdio.Stdio>,
 ): Promise<void> {
   scrubCursorWorkerEnvironment(process.env);
+  // Prefer the host platform rg.exe. pnpm may still hoist a Linux ELF as `.bin/rg` on Windows.
+  applyCursorRipgrepEnv(process.env, {
+    ripgrepPath: resolveCursorRipgrepPath({
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Worker bootstrap has no Effect runtime.
+      platform: process.platform,
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Worker bootstrap has no Effect runtime.
+      arch: process.arch,
+    }),
+    pathDelimiter: NodePath.delimiter,
+  });
 
   // Reserve fd 1 exclusively for NDJSON frames; redirect stray SDK logs to stderr.
   const rawStdoutWrite = process.stdout.write.bind(process.stdout);

@@ -2,6 +2,7 @@ import type { AgentMessage, InteractionUpdate, RunResult, SteerAckOutcome } from
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -19,6 +20,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
+import { applyCursorRipgrepEnv, resolveCursorRipgrepPath } from "./cursorRipgrepEnv.ts";
 import {
   type CursorWorkerMessage,
   type CursorWorkerRequest,
@@ -168,11 +170,17 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           Effect.onError(() => teardownScope()),
           Effect.mapError((cause) => toRunnerError("worker.launch", cause)),
         );
+        const platform = yield* HostProcess.Platform;
+        const architecture = yield* HostProcess.Architecture;
         const env: NodeJS.ProcessEnv = {
           ...hostEnvironment,
           ...launch.env,
           ELECTRON_RUN_AS_NODE: "1",
         };
+        applyCursorRipgrepEnv(env, {
+          ripgrepPath: resolveCursorRipgrepPath({ platform, arch: architecture }),
+          pathDelimiter: NodePath.delimiter,
+        });
         const wrapped = yield* agentScope.wrap({
           command: launch.command,
           args: launch.args,
