@@ -46,6 +46,7 @@ import {
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -506,6 +507,11 @@ export interface ThreadManagementServiceShape {
     readonly projectId: ProjectId;
     readonly instanceId: ProviderInstanceId;
   }) => Effect.Effect<boolean>;
+  /** The project's effective default and fallback model picks. */
+  readonly getProjectModelDefaults: (projectId: ProjectId) => Effect.Effect<{
+    readonly defaultModelSelection: ModelSelection | null;
+    readonly fallbackModelSelection: ModelSelection | null;
+  }>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
   readonly waitForThread: (
@@ -680,6 +686,20 @@ const make = Effect.gen(function* () {
           resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId),
         ),
       );
+
+  const getProjectModelDefaults: ThreadManagementServiceShape["getProjectModelDefaults"] = (
+    projectId,
+  ) =>
+    serverSettings.getSettings.pipe(
+      Effect.orDie,
+      Effect.map((current) => {
+        const { settings } = resolveProjectSettings(current, projectId);
+        return {
+          defaultModelSelection: settings.defaultModelSelection,
+          fallbackModelSelection: settings.fallbackModelSelection,
+        };
+      }),
+    );
 
   const hasReceipt: ThreadManagementServiceShape["hasReceipt"] = (commandId) =>
     receipts.getByCommandId(commandId).pipe(
@@ -2003,6 +2023,7 @@ const make = Effect.gen(function* () {
     submitRunOutput,
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
+    getProjectModelDefaults,
     hasReceipt,
     waitForThread,
     settleAfterRun,

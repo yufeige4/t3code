@@ -431,7 +431,12 @@ it.effect.each([
     const projectId = ProjectId.make("project:test");
     const ended = yield* Deferred.make<void>();
     const sent = yield* Ref.make("");
-    const run = { id: "run:2", status: outcome.status, rootNodeId: "node:root" };
+    const run = {
+      id: "run:2",
+      status: outcome.status,
+      rootNodeId: "node:root",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    };
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -440,6 +445,9 @@ it.effect.each([
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             sendToThread: (input) => Ref.set(sent, input.messageId).pipe(Effect.as({} as never)),
             getThreadShell: () => Effect.succeed(threadShell(projectId)),
+            // The only model is the one that failed, so nothing is retried.
+            getProjectModelDefaults: () =>
+              Effect.succeed({ defaultModelSelection: null, fallbackModelSelection: null }),
             getProjectThreadRecords: () =>
               Effect.map(
                 Ref.get(sent),
@@ -511,6 +519,135 @@ it.effect.each([
       yield* Deferred.succeed(ended, undefined);
       const recorded = Option.getOrUndefined(yield* Fiber.join(failed));
       assert.equal(recorded?.lastRunError, outcome.error);
+      assert.equal(recorded?.runCount, 1);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  { retryStatus: "completed", error: null },
+  {
+    retryStatus: "failed",
+    error: "Fallback failed too (retried on another model after: Weekly usage limit reached)",
+  },
+] as const)("a failed run is retried once on the fallback model and $retryStatus", (outcome) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:test");
+    const failedModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const fallbackModel = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "sonnet" };
+    const ended = yield* Deferred.make<void>();
+    const retryFollowed = yield* Deferred.make<void>();
+    const sent = yield* Ref.make<
+      ReadonlyArray<{ readonly messageId: string; readonly model: unknown; readonly text: string }>
+    >([]);
+    const runOf = (index: number, messageId: string) => ({
+      id: `run:${index + 1}`,
+      status: index === 0 ? "failed" : outcome.retryStatus,
+      rootNodeId: "node:root",
+      userMessageId: messageId,
+      modelSelection: index === 0 ? failedModel : fallbackModel,
+    });
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            sendToThread: (input) =>
+              Ref.update(sent, (all) => [
+                ...all,
+                { messageId: input.messageId, model: input.modelSelection, text: input.text },
+              ]).pipe(Effect.as({} as never)),
+            getThreadShell: () => Effect.succeed(threadShell(projectId)),
+            getProjectModelDefaults: () =>
+              Effect.succeed({
+                defaultModelSelection: failedModel,
+                fallbackModelSelection: fallbackModel,
+              }),
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getProjectThreadRecords: () =>
+              Effect.map(
+                Ref.get(sent),
+                (all) =>
+                  ({
+                    runs: all.map((entry, index) => runOf(index, entry.messageId)),
+                    messages: all.map((entry, index) => ({
+                      id: entry.messageId,
+                      runId: `run:${index + 1}`,
+                    })),
+                    turnItems: [
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId: "run:1",
+                        nodeId: "node:root",
+                        failure: { message: "Weekly usage limit reached" },
+                      },
+                      {
+                        type: "error",
+                        status: "failed",
+                        runId: "run:2",
+                        nodeId: "node:root",
+                        failure: { message: "Fallback failed too" },
+                      },
+                    ],
+                  }) as never,
+              ),
+            waitForThread: (input) =>
+              Effect.gen(function* () {
+                const all = yield* Ref.get(sent);
+                const index = input.runId === "run:1" ? 0 : 1;
+                if (index === 0) yield* Deferred.await(ended);
+                else yield* Deferred.succeed(retryFollowed, undefined);
+                return {
+                  threadId: input.threadId,
+                  run: runOf(index, all[index]?.messageId ?? ""),
+                  timedOut: false,
+                } as never;
+              }),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          NodeCrypto.layer,
+          Scheduler.layer,
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        id: ScheduledTaskId.make("task:fallback"),
+        title: "Fallback",
+        prompt: "Update the notes",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId,
+        threadId: ThreadId.make("thread:fallback"),
+        workspaceStrategy: { type: "root" },
+        modelSelection: failedModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      yield* service.runNow({ id: task.id });
+      const settled = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
+        Stream.filter((current) => current?.lastRunError === outcome.error),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* Deferred.succeed(ended, undefined);
+      yield* Deferred.await(retryFollowed);
+      const recorded = Option.getOrUndefined(yield* Fiber.join(settled));
+      const messages = yield* Ref.get(sent);
+      assert.equal(messages.length, 2);
+      assert.equal(messages[0]?.model, undefined);
+      assert.deepEqual(messages[1]?.model, fallbackModel);
+      assert.equal(messages[1]?.messageId, `${messages[0]?.messageId}:fallback`);
+      assert.equal(messages[1]?.text, "Update the notes");
+      assert.equal(recorded?.lastRunStatus, outcome.error === null ? "succeeded" : "failed");
       assert.equal(recorded?.runCount, 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

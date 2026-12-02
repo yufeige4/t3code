@@ -253,6 +253,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     submitRunOutput: unused,
     assertProviderInstanceEnabled: unused,
     isProviderInstanceEnabledForProject: unused,
+    getProjectModelDefaults: unused,
     hasReceipt: unused,
     waitForThread: unused,
     settleAfterRun: unused,

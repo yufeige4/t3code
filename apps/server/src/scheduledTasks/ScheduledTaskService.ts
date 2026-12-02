@@ -1,6 +1,7 @@
 import {
   CommandId,
   MessageId,
+  type ModelSelection,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
   ScheduledTask,
@@ -60,6 +61,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
 import {
@@ -333,6 +335,16 @@ const UNSUCCESSFUL_RUN_ERRORS = {
   rolled_back: "The run was rolled back.",
 } as const;
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
+
+/** What a failed scheduled run needs to be sent again on another model. */
+interface ScheduledRunRetry {
+  readonly commandId: CommandId;
+  readonly prompt: string;
+  readonly freshContext: boolean;
+  readonly storedModel: ModelSelection;
+  readonly createdBy: ScheduledTask["createdBy"];
+  readonly creationSource: ScheduledTask["creationSource"];
+}
 
 function nextRunAt(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
@@ -908,6 +920,49 @@ export const layer = Layer.effect(
       ),
     );
 
+    // A failed run is sent once more on another model, so one unavailable model does not
+    // stop the task: the project's fallback model, else its default model, else the task's
+    // stored model, whichever differs from the failed run's. The retry's outcome is recorded.
+    const pickRetryModel = Effect.fn("ScheduledTaskService.pickRetryModel")(function* (
+      projectId: ProjectId,
+      failed: ModelSelection,
+      stored: ModelSelection,
+      usageLimited: boolean,
+    ) {
+      const defaults = yield* threadManagement.getProjectModelDefaults(projectId);
+      for (const candidate of [
+        defaults.fallbackModelSelection,
+        defaults.defaultModelSelection,
+        stored,
+      ]) {
+        if (candidate === null || modelSelectionsEqual(candidate, failed)) continue;
+        // A limited provider holds its queue and would fail every model it serves.
+        if (usageLimited && candidate.instanceId === failed.instanceId) continue;
+        const enabled = yield* threadManagement.isProviderInstanceEnabledForProject({
+          projectId,
+          instanceId: candidate.instanceId,
+        });
+        if (enabled) return candidate;
+      }
+      return null;
+    });
+
+    // Follows one dispatched message to its run's end; null when it has no run.
+    const followRun = Effect.fn("ScheduledTaskService.followRun")(function* (
+      thread: { readonly projectId: ProjectId; readonly threadId: ThreadId },
+      messageId: MessageId,
+    ) {
+      const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
+      const dispatched = runs.find((run) => run.userMessageId === messageId);
+      if (dispatched === undefined) return null;
+      const { run } = yield* threadManagement.waitForThread({
+        ...thread,
+        runId: dispatched.id,
+        timeoutMs: RUN_OUTCOME_WAIT_MS,
+      });
+      return run;
+    });
+
     // A dispatch is recorded once the message is accepted; the provider can still
     // reject the turn after that, so follow the run and record its failure. A one-time
     // task whose turn completed at or after its runAt is spent, so it is removed; its
@@ -916,61 +971,104 @@ export const layer = Layer.effect(
       taskId: ScheduledTaskId,
       startedAtIso: string,
       threadId: ThreadId,
-      messageId: MessageId,
+      firstMessageId: MessageId,
+      retry: ScheduledRunRetry | null,
     ) {
       const shell = yield* threadManagement.getThreadShell(threadId);
       if (shell === null) return;
       const thread = { projectId: shell.projectId, threadId };
-      const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
-      const dispatched = runs.find((run) => run.userMessageId === messageId);
-      if (dispatched === undefined) return;
-      const { run } = yield* threadManagement.waitForThread({
-        ...thread,
-        runId: dispatched.id,
-        timeoutMs: RUN_OUTCOME_WAIT_MS,
-      });
-      if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status)) return;
-      if (run.status === "completed") {
-        const removed = yield* sql`
-          DELETE FROM scheduled_tasks
+      let messageId = firstMessageId;
+      let run = yield* followRun(thread, messageId);
+      let firstError: string | null = null;
+      while (run !== null && ThreadManagementService.isTerminalRunStatus(run.status)) {
+        if (run.status === "completed") {
+          const removed = yield* sql`
+            DELETE FROM scheduled_tasks
+            WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+              AND last_run_status = 'succeeded' AND next_run_at IS NULL
+              AND json_extract(schedule_json, '$.type') = 'once'
+              AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
+            RETURNING task_id
+          `;
+          if (removed.length > 0) yield* notifyChanged;
+          return;
+        }
+        // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
+        // thread holds tens of thousands of items.
+        const { turnItems, messages } = yield* threadManagement.getProjectThreadRecords(
+          thread,
+          ["turnItems", "messages"],
+          {
+            messageIds: [messageId],
+            turnItemRunId: run.id,
+            turnItemTypes: ["error"],
+            turnItemStatuses: ["failed"],
+          },
+        );
+        // A queued message promoted to a steer cancels its run and joins the active one.
+        if (
+          run.status === "cancelled" &&
+          messages.find((message) => message.id === messageId)?.runId !== run.id
+        )
+          return;
+        const failure = latestRootProviderFailure(run, turnItems);
+        const error = failure?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
+        // Stopped, cancelled and rolled-back runs were someone's choice; only failures retry.
+        const retryModel =
+          firstError === null && retry !== null && run.status === "failed"
+            ? yield* pickRetryModel(
+                thread.projectId,
+                run.modelSelection,
+                retry.storedModel,
+                failure?.class === "usage_limit",
+              )
+            : null;
+        if (retry !== null && retryModel !== null) {
+          const retryMessageId = MessageId.make(`${firstMessageId}:fallback`);
+          const sent = yield* Effect.exit(
+            threadManagement.sendToThread({
+              ...thread,
+              commandId: CommandId.make(`${retry.commandId}:fallback`),
+              messageId: retryMessageId,
+              scheduledTaskId: taskId,
+              text: retry.prompt,
+              attachments: [],
+              mode: "queue",
+              modelSelection: retryModel,
+              ...(retry.freshContext ? { freshContext: true } : {}),
+              createdBy: retry.createdBy,
+              creationSource: retry.creationSource,
+            }),
+          );
+          if (sent._tag === "Success") {
+            yield* Effect.logInfo("Scheduled run failed; retrying it on another model", {
+              taskId,
+              failedModel: run.modelSelection.model,
+              retryModel: retryModel.model,
+            });
+            firstError = error;
+            messageId = retryMessageId;
+            run = yield* followRun(thread, messageId);
+            continue;
+          }
+          yield* Effect.logWarning("Could not retry a failed scheduled run on another model", {
+            taskId,
+            cause: sent.cause,
+          });
+        }
+        const recordedError =
+          firstError === null ? error : `${error} (retried on another model after: ${firstError})`;
+        const updated = yield* sql`
+          UPDATE scheduled_tasks
+          SET last_run_status = 'failed', last_run_error = ${recordedError}
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-            AND last_run_status = 'succeeded' AND next_run_at IS NULL
-            AND json_extract(schedule_json, '$.type') = 'once'
-            AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
+            AND (last_run_status = 'succeeded'
+              OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
           RETURNING task_id
         `;
-        if (removed.length > 0) yield* notifyChanged;
+        if (updated.length > 0) yield* notifyChanged;
         return;
       }
-      // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
-      // thread holds tens of thousands of items.
-      const { turnItems, messages } = yield* threadManagement.getProjectThreadRecords(
-        thread,
-        ["turnItems", "messages"],
-        {
-          messageIds: [messageId],
-          turnItemRunId: run.id,
-          turnItemTypes: ["error"],
-          turnItemStatuses: ["failed"],
-        },
-      );
-      // A queued message promoted to a steer cancels its run and joins the active one.
-      if (
-        run.status === "cancelled" &&
-        messages.find((message) => message.id === messageId)?.runId !== run.id
-      )
-        return;
-      const error =
-        latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
-      const updated = yield* sql`
-        UPDATE scheduled_tasks
-        SET last_run_status = 'failed', last_run_error = ${error}
-        WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-          AND (last_run_status = 'succeeded'
-            OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
-        RETURNING task_id
-      `;
-      if (updated.length > 0) yield* notifyChanged;
     });
 
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
@@ -1228,7 +1326,14 @@ export const layer = Layer.effect(
           );
         if (written) yield* notifyChanged;
         if (written && threadId !== null) {
-          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
+          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId, {
+            commandId,
+            prompt,
+            freshContext: threadMode === "fresh_session",
+            storedModel: active.modelSelection,
+            createdBy: active.createdBy,
+            creationSource: active.creationSource,
+          }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not record scheduled run outcome", {
                 taskId: active.id,
