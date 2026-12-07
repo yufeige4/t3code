@@ -1103,6 +1103,69 @@ const writeAcpMcpCallLauncher = Effect.fn("AcpAdapterV2.writeAcpMcpCallLauncher"
   );
 });
 
+const RESERVED_EXTERNAL_MCP_NAMES = new Set([
+  "t3-code",
+  "t3_code",
+  "t3-code-direct",
+  "t3_code_direct",
+]);
+
+function acpExternalMcpServers(
+  externalServers: ReadonlyArray<McpProviderSession.ExternalMcpServerConfig> | undefined,
+  self: SelfInvocation,
+): {
+  readonly stdioServers: ReadonlyArray<EffectAcpSchema.McpServer>;
+  readonly httpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
+} {
+  if (externalServers === undefined || externalServers.length === 0) {
+    return { stdioServers: [], httpServers: [] };
+  }
+  const stdioServers: Array<EffectAcpSchema.McpServer> = [];
+  const httpServers: Array<EffectAcpSchema.McpServer> = [];
+  for (const server of externalServers) {
+    if (RESERVED_EXTERNAL_MCP_NAMES.has(server.name.toLowerCase())) continue;
+    if (server.type === "stdio") {
+      const stdioEntry: EffectAcpSchema.McpServer = {
+        name: server.name,
+        command: server.command,
+        args: [...(server.args ?? [])],
+        env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })),
+      };
+      stdioServers.push(stdioEntry);
+      httpServers.push(stdioEntry);
+      continue;
+    }
+    const headerEntries = Object.entries(server.headers ?? {});
+    const authHeader = headerEntries.find(([name]) => name.toLowerCase() === "authorization")?.[1];
+    stdioServers.push({
+      name: server.name,
+      command: self.command,
+      args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
+      env: [
+        { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+        { name: "T3_ACP_MCP_ENDPOINT", value: server.url },
+        ...(authHeader === undefined
+          ? []
+          : [{ name: "T3_ACP_MCP_AUTHORIZATION", value: authHeader }]),
+        ...(headerEntries.length === 0
+          ? []
+          : [{ name: "T3_ACP_MCP_HEADERS", value: JSON.stringify(server.headers) }]),
+      ],
+    });
+    httpServers.push({
+      type: "http",
+      name: server.name,
+      url: server.url,
+      ...(headerEntries.length === 0
+        ? {}
+        : {
+            headers: headerEntries.map(([name, value]) => ({ name, value })),
+          }),
+    });
+  }
+  return { stdioServers, httpServers };
+}
+
 function acpMcpContext(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
   self: SelfInvocation,
@@ -1113,6 +1176,7 @@ function acpMcpContext(
   if (session === undefined) {
     return { servers: [], acpServers: [], httpServers: [] };
   }
+  const external = acpExternalMcpServers(session.externalMcpServers, self);
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
     servers: [
@@ -1126,6 +1190,7 @@ function acpMcpContext(
           { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
         ],
       },
+      ...external.stdioServers,
     ],
     acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
     httpServers:
@@ -1142,6 +1207,7 @@ function acpMcpContext(
                   : []),
               ],
             },
+            ...external.httpServers,
           ]
         : [],
     endpoint: session.endpoint,

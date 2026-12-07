@@ -22,6 +22,33 @@ import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
 } from "@t3tools/contracts";
+
+const ExternalMcpServerName = TrimmedNonEmptyString.check(
+  Schema.isPattern(/^(?!.*__)[A-Za-z0-9_-]{1,64}$/),
+);
+
+export const ExternalMcpServerInput = Schema.Union([
+  Schema.Struct({
+    name: ExternalMcpServerName,
+    type: Schema.Literal("http"),
+    url: TrimmedNonEmptyString,
+    headers: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  }),
+  Schema.Struct({
+    name: ExternalMcpServerName,
+    type: Schema.Literal("streamable-http"),
+    url: TrimmedNonEmptyString,
+    headers: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  }),
+  Schema.Struct({
+    name: ExternalMcpServerName,
+    type: Schema.Literal("stdio"),
+    command: TrimmedNonEmptyString,
+    args: Schema.optional(Schema.Array(Schema.String)),
+    env: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  }),
+]);
+export type ExternalMcpServerInput = typeof ExternalMcpServerInput.Type;
 import * as FileSystem from "effect/FileSystem";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ServerConfig from "../../../config.ts";
@@ -163,6 +190,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
         description: "As in `t3_thread_send`. Needs `message`.",
       }),
     ),
+    mcpServers: Schema.optional(Schema.Array(ExternalMcpServerInput).check(Schema.isMaxLength(8))),
     clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
     /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),

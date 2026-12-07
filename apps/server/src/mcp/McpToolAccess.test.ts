@@ -397,6 +397,7 @@ const linkedProbe = {
     threadId: Schema.optional(ThreadId),
     runtimeMode: Schema.optional(RuntimeMode),
     interactionMode: Schema.optional(ProviderInteractionMode),
+    mcpServers: Schema.optional(Schema.Unknown),
   }),
 };
 const LinkedProbeToolkit = Toolkit.make(
@@ -454,6 +455,42 @@ it.effect.each([
     "interaction_mode_escalation_denied",
   ],
   ["starts_threads", plan, { environmentId: box }, "starts_threads in environment-box"],
+  [
+    "starts_threads",
+    fullAccessClient,
+    {
+      environmentId: box,
+      mcpServers: [{ name: "ext", type: "http", url: "http://127.0.0.1:9999/mcp" }],
+    },
+    "capability_denied",
+  ],
+  [
+    "starts_threads",
+    fullAccessClient,
+    {
+      environmentId: here,
+      mcpServers: [{ name: "ext", type: "http", url: "http://127.0.0.1:9999/mcp" }],
+    },
+    "capability_denied",
+  ],
+  [
+    "starts_threads",
+    fullAccessClient,
+    {
+      environmentId: here,
+      mcpServers: [],
+    },
+    "capability_denied",
+  ],
+  [
+    "starts_threads",
+    fullAccessClient,
+    {
+      environmentId: box,
+      mcpServers: [],
+    },
+    "capability_denied",
+  ],
   ["writes_environment", supervised, { environmentId: box }, "capability_denied"],
   [
     "writes_environment",

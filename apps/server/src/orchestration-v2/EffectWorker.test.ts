@@ -40,7 +40,9 @@ import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
+import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -123,6 +125,7 @@ function layerExecutorFor(input: {
         closeInstance: () => Effect.void,
         release: () => record("release"),
         detach: () => record("detach"),
+        revokeMcpCredentialIfMatched: () => Effect.void,
         otherWorkingThreads: () => Effect.succeed([]),
         releaseUnlessBusy: () => Effect.succeed(true),
         forgetLoadedProviderThread: () => Effect.void,
@@ -840,4 +843,638 @@ it.effect.each([3, 4])(
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
     }),
+);
+
+it.effect(
+  "guards terminal.cleanup external MCP clearing by expected generation and preserves retry on projection read failure",
+  () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const now = yield* DateTime.now;
+      const cleanupThreadId = ThreadId.make("thread:effect-worker-terminal-cleanup-gen");
+      const gen1 = (yield* mcpSessions.registerExternalMcp(
+        cleanupThreadId,
+        [{ name: "srv-gen-1", type: "http", url: "http://127.0.0.1:4195/mcp" }],
+        "fp-gen-1",
+      )).generation;
+      const gen2 = (yield* mcpSessions.registerExternalMcp(
+        cleanupThreadId,
+        [{ name: "srv-gen-2", type: "http", url: "http://127.0.0.1:4196/mcp" }],
+        "fp-gen-2",
+      )).generation;
+      assert.isTrue(gen2 > gen1);
+      const mcpInstanceId = yield* mcpSessions.getInstanceId();
+
+      const baseEffect: EffectOutbox.OrchestrationEffectV2 = {
+        ...restartEffect(now, { type: "detach" }),
+        id: "effect:terminal-cleanup:gen",
+        threadId: cleanupThreadId,
+        request: {
+          type: "terminal.cleanup",
+          externalMcpGeneration: gen1,
+          externalMcpInstanceId: mcpInstanceId,
+        },
+      };
+
+      const makeCleanupLayer = (
+        getThread: () => Effect.Effect<
+          OrchestrationV2ThreadProjection["thread"],
+          | ProjectionStore.ProjectionStoreReadError
+          | ProjectionStore.ProjectionStoreThreadNotFoundError
+        >,
+      ) =>
+        EffectWorker.layerExecutor.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({}),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+              Layer.mock(ProviderTurnStartService.ProviderTurnStartServiceV2)({}),
+              Layer.mock(RunFinalizationService.RunFinalizationService)({}),
+              Layer.mock(CheckpointRollbackService.CheckpointRollbackServiceV2)({}),
+              Layer.mock(RuntimeRequestService.RuntimeRequestServiceV2)({}),
+              Layer.mock(ThreadTitleRegenerationService.ThreadTitleRegenerationService)({}),
+              Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
+              Layer.mock(ResourceCleanupService.ResourceCleanupService)({
+                cleanupTerminals: () => Effect.void,
+                cleanupDevices: () => Effect.void,
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread,
+              }),
+              ServerSettings.layerTest(),
+              Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions),
+            ),
+          ),
+        );
+
+      const archivedThread = {
+        id: cleanupThreadId,
+        projectId: ProjectId.make("project:cleanup-gen"),
+        archivedAt: now,
+        deletedAt: null,
+      } as unknown as OrchestrationV2ThreadProjection["thread"];
+
+      const activeThread = {
+        id: cleanupThreadId,
+        projectId: ProjectId.make("project:cleanup-gen"),
+        archivedAt: null,
+        deletedAt: null,
+      } as unknown as OrchestrationV2ThreadProjection["thread"];
+
+      // 1. Stale externalMcpGeneration=gen1 does not clear newer gen2 binding.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute(baseEffect);
+      }).pipe(Effect.provide(makeCleanupLayer(() => Effect.succeed(archivedThread))));
+      assert.equal((yield* mcpSessions.readExternalMcp(cleanupThreadId))?.[0]?.name, "srv-gen-2");
+
+      // 2. externalMcpGeneration=null, omitted generation (legacy row), or cross-instance externalMcpInstanceId does not clear newly registered gen2.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:null",
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: null,
+            externalMcpInstanceId: mcpInstanceId,
+          },
+        });
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:legacy-no-gen",
+          request: { type: "terminal.cleanup" },
+        });
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:cross-instance",
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: gen2,
+            externalMcpInstanceId: "prior-process-instance",
+          },
+        });
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:missing-instance",
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: gen2,
+          },
+        });
+      }).pipe(Effect.provide(makeCleanupLayer(() => Effect.succeed(archivedThread))));
+      assert.equal((yield* mcpSessions.readExternalMcp(cleanupThreadId))?.[0]?.name, "srv-gen-2");
+
+      // 3. Projection read failure surfaces OrchestrationEffectExecutionError (preserving outbox retry) and skips clearing.
+      const readErrorExit = yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:read-err",
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: gen2,
+            externalMcpInstanceId: mcpInstanceId,
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          makeCleanupLayer(() =>
+            Effect.fail(
+              new ProjectionStore.ProjectionStoreReadError({
+                threadId: cleanupThreadId,
+                cause: new Error("simulated projection sqlite failure"),
+              }),
+            ),
+          ),
+        ),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.isFailure(readErrorExit));
+      if (Exit.isFailure(readErrorExit)) {
+        const error = Option.getOrUndefined(Cause.findErrorOption(readErrorExit.cause));
+        assert.equal(error?._tag, "OrchestrationEffectExecutionError");
+      }
+      assert.equal((yield* mcpSessions.readExternalMcp(cleanupThreadId))?.[0]?.name, "srv-gen-2");
+
+      // 4. Unarchived/active thread skips clearing even when expected generation matches gen2.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:active",
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: gen2,
+            externalMcpInstanceId: mcpInstanceId,
+          },
+        });
+      }).pipe(Effect.provide(makeCleanupLayer(() => Effect.succeed(activeThread))));
+      assert.equal((yield* mcpSessions.readExternalMcp(cleanupThreadId))?.[0]?.name, "srv-gen-2");
+
+      // 5. Deleted thread (ProjectionStoreThreadNotFoundError) with matching gen2 + instanceId clears external MCP.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...baseEffect,
+          id: "effect:terminal-cleanup:deleted-match",
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: gen2,
+            externalMcpInstanceId: mcpInstanceId,
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          makeCleanupLayer(() =>
+            Effect.fail(
+              new ProjectionStore.ProjectionStoreThreadNotFoundError({
+                threadId: cleanupThreadId,
+              }),
+            ),
+          ),
+        ),
+      );
+      assert.isUndefined(yield* mcpSessions.readExternalMcp(cleanupThreadId));
+
+      // 6. external-mcp.cleanup respects onlyIfNoActiveRuns, skips on active/queued run, retries on projection read error, and clears matching generation once terminal.
+      const cancelThreadId = ThreadId.make("thread:effect-worker-external-cleanup");
+      const genCancel1 = (yield* mcpSessions.registerExternalMcp(
+        cancelThreadId,
+        [{ name: "srv-cancel-1", type: "http", url: "http://127.0.0.1:4197/mcp" }],
+        "fp-cancel-1",
+      )).generation;
+      const genCancel2 = (yield* mcpSessions.registerExternalMcp(
+        cancelThreadId,
+        [{ name: "srv-cancel-2", type: "http", url: "http://127.0.0.1:4198/mcp" }],
+        "fp-cancel-2",
+      )).generation;
+
+      const makeRecordsLayer = (
+        getThreadRecords: () => Effect.Effect<
+          Pick<OrchestrationV2ThreadProjection, "runs">,
+          | ProjectionStore.ProjectionStoreReadError
+          | ProjectionStore.ProjectionStoreThreadNotFoundError
+        >,
+      ) =>
+        EffectWorker.layerExecutor.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({}),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+              Layer.mock(ProviderTurnStartService.ProviderTurnStartServiceV2)({}),
+              Layer.mock(RunFinalizationService.RunFinalizationService)({}),
+              Layer.mock(CheckpointRollbackService.CheckpointRollbackServiceV2)({}),
+              Layer.mock(RuntimeRequestService.RuntimeRequestServiceV2)({}),
+              Layer.mock(ThreadTitleRegenerationService.ThreadTitleRegenerationService)({}),
+              Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
+              Layer.mock(ResourceCleanupService.ResourceCleanupService)({}),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () => getThreadRecords() as never,
+              }),
+              ServerSettings.layerTest(),
+              Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions),
+            ),
+          ),
+        );
+
+      const extCleanupEffect = {
+        ...restartEffect(now, { type: "detach" }),
+        id: "effect:external-mcp-cleanup:active-run",
+        threadId: cancelThreadId,
+        request: {
+          type: "external-mcp.cleanup" as const,
+          externalMcpGeneration: genCancel2,
+          externalMcpInstanceId: mcpInstanceId,
+          onlyIfNoActiveRuns: true,
+        },
+      };
+
+      // Skips clearing when another active/queued run exists.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute(extCleanupEffect);
+      }).pipe(
+        Effect.provide(
+          makeRecordsLayer(() =>
+            Effect.succeed({
+              runs: [{ id: RunId.make("run:still-running"), status: "running" }] as never,
+            }),
+          ),
+        ),
+      );
+      assert.equal((yield* mcpSessions.readExternalMcp(cancelThreadId))?.[0]?.name, "srv-cancel-2");
+
+      // Projection read error surfaces OrchestrationEffectExecutionError (preserving outbox retry) and skips clearing.
+      const extReadErrorExit = yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...extCleanupEffect,
+          id: "effect:external-mcp-cleanup:read-err",
+        });
+      }).pipe(
+        Effect.provide(
+          makeRecordsLayer(() =>
+            Effect.fail(
+              new ProjectionStore.ProjectionStoreReadError({
+                threadId: cancelThreadId,
+                cause: new Error("simulated projection read error"),
+              }),
+            ),
+          ),
+        ),
+        Effect.exit,
+      );
+      assert.isTrue(Exit.isFailure(extReadErrorExit));
+      if (Exit.isFailure(extReadErrorExit)) {
+        const error = Option.getOrUndefined(Cause.findErrorOption(extReadErrorExit.cause));
+        assert.equal(error?._tag, "OrchestrationEffectExecutionError");
+      }
+      assert.equal((yield* mcpSessions.readExternalMcp(cancelThreadId))?.[0]?.name, "srv-cancel-2");
+
+      // Stale generation or mismatched/missing instanceId skips clearing newer genCancel2 even once all runs are terminal.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...extCleanupEffect,
+          id: "effect:external-mcp-cleanup:stale-gen",
+          request: {
+            type: "external-mcp.cleanup",
+            externalMcpGeneration: genCancel1,
+            externalMcpInstanceId: mcpInstanceId,
+            onlyIfNoActiveRuns: true,
+          },
+        });
+        yield* executor.execute({
+          ...extCleanupEffect,
+          id: "effect:external-mcp-cleanup:stale-instance",
+          request: {
+            type: "external-mcp.cleanup",
+            externalMcpGeneration: genCancel2,
+            externalMcpInstanceId: "prior-process-instance",
+          },
+        });
+        yield* executor.execute({
+          ...extCleanupEffect,
+          id: "effect:external-mcp-cleanup:missing-instance",
+          request: {
+            type: "external-mcp.cleanup",
+            externalMcpGeneration: genCancel2,
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          makeRecordsLayer(() =>
+            Effect.succeed({
+              runs: [{ id: RunId.make("run:cancelled"), status: "cancelled" }] as never,
+            }),
+          ),
+        ),
+      );
+      assert.equal((yield* mcpSessions.readExternalMcp(cancelThreadId))?.[0]?.name, "srv-cancel-2");
+
+      // Matching generation clears once all runs are terminal.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...extCleanupEffect,
+          id: "effect:external-mcp-cleanup:terminal-match",
+        });
+      }).pipe(
+        Effect.provide(
+          makeRecordsLayer(() =>
+            Effect.succeed({
+              runs: [{ id: RunId.make("run:cancelled"), status: "cancelled" }] as never,
+            }),
+          ),
+        ),
+      );
+      assert.isUndefined(yield* mcpSessions.readExternalMcp(cancelThreadId));
+
+      // Unconditional cleanup (thread.settle / thread.auto-settle without live session) clears matching gen.
+      const settleGen = (yield* mcpSessions.registerExternalMcp(
+        cancelThreadId,
+        [{ name: "srv-auto-settle", type: "http", url: "http://127.0.0.1:4199/mcp" }],
+        "fp-auto-settle",
+      )).generation;
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...extCleanupEffect,
+          id: "effect:external-mcp-cleanup:auto-settle",
+          request: {
+            type: "external-mcp.cleanup",
+            externalMcpGeneration: settleGen,
+            externalMcpInstanceId: mcpInstanceId,
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          makeRecordsLayer(() =>
+            Effect.die("unexpected projection read for unconditional cleanup"),
+          ),
+        ),
+      );
+      assert.isUndefined(yield* mcpSessions.readExternalMcp(cancelThreadId));
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+);
+
+it.effect(
+  "provider-session.detach gates revokeMcpCredential on both expectedMcpInstanceId and expectedMcpCredentialId",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const recordedDetaches: Array<Record<string, unknown>> = [];
+      const layer = EffectWorker.layerExecutor.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(
+              ProviderSessionManager.ProviderSessionManagerV2,
+              ProviderSessionManager.ProviderSessionManagerV2.of({
+                shutdown: Effect.void,
+                open: () => Effect.die("unused open"),
+                get: () => Effect.succeedNone,
+                isLive: () => Effect.succeed(false),
+                close: () => Effect.void,
+                closeInstance: () => Effect.void,
+                release: () => Effect.void,
+                detach: (input) =>
+                  Effect.sync(() => {
+                    recordedDetaches.push({ ...input });
+                  }),
+                revokeMcpCredentialIfMatched: () => Effect.void,
+                otherWorkingThreads: () => Effect.succeed([]),
+                releaseUnlessBusy: () => Effect.succeed(true),
+                forgetLoadedProviderThread: () => Effect.void,
+                subscribePromptSuggestion: () => Stream.empty,
+              }),
+            ),
+            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({}),
+            Layer.mock(ProviderTurnStartService.ProviderTurnStartServiceV2)({}),
+            Layer.mock(RunFinalizationService.RunFinalizationService)({}),
+            Layer.mock(CheckpointRollbackService.CheckpointRollbackServiceV2)({}),
+            Layer.mock(RuntimeRequestService.RuntimeRequestServiceV2)({}),
+            Layer.mock(ThreadTitleRegenerationService.ThreadTitleRegenerationService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+            Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
+            ServerSettings.layerTest({}),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+
+        // 1. Legacy/unscoped revokeMcpCredential without expectedMcpInstanceId + expectedMcpCredentialId must not pass revoke flag.
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:detach-missing-guard",
+          request: {
+            type: "provider-session.detach",
+            providerSessionId: oldSessionId,
+            revokeMcpCredential: true,
+          },
+        });
+        assert.isUndefined(recordedDetaches.at(-1)?.revokeMcpCredential);
+
+        // 2. Partial guard (missing expectedMcpCredentialId) also withholds revokeMcpCredential.
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:detach-partial-guard",
+          request: {
+            type: "provider-session.detach",
+            providerSessionId: oldSessionId,
+            revokeMcpCredential: true,
+            expectedMcpInstanceId: "inst-1",
+          },
+        });
+        assert.isUndefined(recordedDetaches.at(-1)?.revokeMcpCredential);
+
+        // 3. Complete identity guard forwards revokeMcpCredential + both expected fields.
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:detach-full-guard",
+          request: {
+            type: "provider-session.detach",
+            providerSessionId: oldSessionId,
+            revokeMcpCredential: true,
+            expectedMcpCredentialId: "cred-1",
+            expectedMcpInstanceId: "inst-1",
+          },
+        });
+        assert.strictEqual(recordedDetaches.at(-1)?.revokeMcpCredential, true);
+        assert.strictEqual(recordedDetaches.at(-1)?.expectedMcpCredentialId, "cred-1");
+        assert.strictEqual(recordedDetaches.at(-1)?.expectedMcpInstanceId, "inst-1");
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect(
+  "EffectWorker terminal.cleanup revokes matched MCP credential only on non-active threads and clears deleted unbound launch fingerprints",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const mcpInstanceId = yield* mcpSessions.getInstanceId();
+      const targetThreadId = ThreadId.make("thread:effect-worker-term-cred");
+      const unboundThreadId = ThreadId.make("thread:effect-worker-term-unbound");
+
+      const unboundClaim = yield* mcpSessions.claimOrVerifyExternalMcp(unboundThreadId, {
+        replaying: false,
+        servers: [{ name: "srv-unbound", type: "http", url: "http://127.0.0.1:4199/mcp" }],
+        fingerprint: "fp-unbound-deleted",
+      });
+      assert.strictEqual(unboundClaim.status, "claimed");
+      if (unboundClaim.status === "claimed") {
+        yield* mcpSessions.clearExternalMcp(unboundThreadId, unboundClaim.generation, undefined, {
+          expectedInstanceId: unboundClaim.instanceId,
+        });
+      }
+      assert.isUndefined(yield* mcpSessions.readExternalMcpBinding(unboundThreadId));
+
+      const recordedRevokes: Array<{
+        readonly threadId: ThreadId;
+        readonly expectedMcpCredentialId: string;
+        readonly expectedMcpInstanceId: string;
+      }> = [];
+      const terminalCleanups: Array<string> = [];
+      const deviceCleanups: Array<string> = [];
+
+      const makeLayer = (
+        getThread: (
+          threadId: ThreadId,
+        ) => Effect.Effect<
+          OrchestrationV2ThreadProjection["thread"],
+          | ProjectionStore.ProjectionStoreReadError
+          | ProjectionStore.ProjectionStoreThreadNotFoundError
+        >,
+      ) =>
+        EffectWorker.layerExecutor.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+              Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({}),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                revokeMcpCredentialIfMatched: (input) =>
+                  Effect.sync(() => {
+                    recordedRevokes.push(input);
+                  }),
+              }),
+              Layer.mock(ProviderTurnStartService.ProviderTurnStartServiceV2)({}),
+              Layer.mock(RunFinalizationService.RunFinalizationService)({}),
+              Layer.mock(CheckpointRollbackService.CheckpointRollbackServiceV2)({}),
+              Layer.mock(RuntimeRequestService.RuntimeRequestServiceV2)({}),
+              Layer.mock(ThreadTitleRegenerationService.ThreadTitleRegenerationService)({}),
+              Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
+              Layer.mock(ResourceCleanupService.ResourceCleanupService)({
+                cleanupTerminals: (threadId) =>
+                  Effect.sync(() => {
+                    terminalCleanups.push(threadId);
+                  }),
+                cleanupDevices: (threadId) =>
+                  Effect.sync(() => {
+                    deviceCleanups.push(threadId);
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread,
+              }),
+              ServerSettings.layerTest(),
+              Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions),
+            ),
+          ),
+        );
+
+      const activeThread = {
+        id: targetThreadId,
+        projectId: ProjectId.make("project:term-cred"),
+        archivedAt: null,
+        deletedAt: null,
+      } as unknown as OrchestrationV2ThreadProjection["thread"];
+      const archivedThread = {
+        ...activeThread,
+        archivedAt: now,
+      } as unknown as OrchestrationV2ThreadProjection["thread"];
+
+      // 1. Active/unarchived thread skips revokeMcpCredentialIfMatched as well as terminal/device cleanup.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:term-cred-active",
+          commandId: CommandId.make("cmd:term-cred-active"),
+          threadId: targetThreadId,
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: null,
+            externalMcpInstanceId: mcpInstanceId,
+            mcpCredentialId: "cred-term-1",
+            mcpInstanceId,
+          },
+        });
+      }).pipe(Effect.provide(makeLayer(() => Effect.succeed(activeThread))));
+      assert.lengthOf(recordedRevokes, 0);
+      assert.lengthOf(terminalCleanups, 0);
+      assert.lengthOf(deviceCleanups, 0);
+
+      // 2. Archived thread invokes revokeMcpCredentialIfMatched with exact ids and cleans up terminals/devices.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:term-cred-archived",
+          commandId: CommandId.make("cmd:term-cred-archived"),
+          threadId: targetThreadId,
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: null,
+            externalMcpInstanceId: mcpInstanceId,
+            mcpCredentialId: "cred-term-1",
+            mcpInstanceId,
+          },
+        });
+      }).pipe(Effect.provide(makeLayer(() => Effect.succeed(archivedThread))));
+      assert.deepEqual(recordedRevokes, [
+        {
+          threadId: targetThreadId,
+          expectedMcpCredentialId: "cred-term-1",
+          expectedMcpInstanceId: mcpInstanceId,
+        },
+      ]);
+      assert.deepEqual(terminalCleanups, [targetThreadId]);
+      assert.deepEqual(deviceCleanups, [targetThreadId]);
+
+      // 3. Deleted thread with externalMcpGeneration: null + matching instance clears unbound launch fingerprint.
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          id: "effect:term-unbound-deleted",
+          commandId: CommandId.make("cmd:term-unbound-deleted"),
+          threadId: unboundThreadId,
+          request: {
+            type: "terminal.cleanup",
+            externalMcpGeneration: null,
+            externalMcpInstanceId: mcpInstanceId,
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          makeLayer((id) =>
+            Effect.fail(new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId: id })),
+          ),
+        ),
+      );
+      assert.deepEqual(
+        yield* mcpSessions.claimOrVerifyExternalMcp(unboundThreadId, {
+          replaying: true,
+          servers: undefined,
+          fingerprint: undefined,
+        }),
+        { status: "none" },
+      );
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
 );

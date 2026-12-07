@@ -23,6 +23,10 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   readonly attachmentIds: ReadonlyArray<string>;
   readonly now: DateTime.Utc;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly externalMcpGeneration?: number | null;
+  readonly externalMcpInstanceId?: string;
+  readonly mcpCredentialId?: string;
+  readonly mcpInstanceId?: string;
 }): Effect.fn.Return<ThreadDeletionPlan, IdAllocator.IdAllocatorV2Error> {
   const { command, projection, now, idAllocator } = input;
   const events: Array<OrchestrationV2DomainEvent> = [];
@@ -206,6 +210,12 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         providerSessionId: session.id,
         detail: "Thread deleted.",
         revokeMcpCredential: true,
+        ...(input.mcpCredentialId === undefined
+          ? {}
+          : { expectedMcpCredentialId: input.mcpCredentialId }),
+        ...(input.mcpInstanceId === undefined
+          ? {}
+          : { expectedMcpInstanceId: input.mcpInstanceId }),
       },
     });
   }
@@ -219,7 +229,17 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     id: `effect:${command.commandId}:terminal.cleanup`,
     commandId: command.commandId,
     threadId: command.threadId,
-    request: { type: "terminal.cleanup" },
+    request: {
+      type: "terminal.cleanup",
+      ...(input.externalMcpGeneration === undefined
+        ? {}
+        : { externalMcpGeneration: input.externalMcpGeneration }),
+      ...(input.externalMcpInstanceId === undefined
+        ? {}
+        : { externalMcpInstanceId: input.externalMcpInstanceId }),
+      ...(input.mcpCredentialId === undefined ? {} : { mcpCredentialId: input.mcpCredentialId }),
+      ...(input.mcpInstanceId === undefined ? {} : { mcpInstanceId: input.mcpInstanceId }),
+    },
   });
   effects.push({
     id: `effect:${command.commandId}:preview.cleanup`,

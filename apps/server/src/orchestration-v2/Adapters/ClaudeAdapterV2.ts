@@ -2849,6 +2849,37 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 // allowedTools pre-approves calls; tools controls availability. Pre-approve T3 tools for headless modes,
 // limited to annotated read-only tools in read-only sandboxes.
 
+const CLAUDE_RESERVED_EXTERNAL_MCP_NAMES = new Set([
+  "t3-code",
+  "t3_code",
+  "t3-code-direct",
+  "t3_code_direct",
+]);
+
+export function isExternalMcpToolName(toolName: string): boolean {
+  return toolName.startsWith("mcp__") && !toolName.startsWith("mcp__t3-code__");
+}
+
+export function externalMcpServerNameFromToolName(toolName: string): string | undefined {
+  if (!toolName.startsWith("mcp__")) return undefined;
+  const separatorIndex = toolName.indexOf("__", 5);
+  if (separatorIndex <= 5) return undefined;
+  return toolName.slice(5, separatorIndex);
+}
+
+export function isMountedExternalMcpTool(
+  toolName: string,
+  mountedExternalServers: ReadonlySet<string>,
+): boolean {
+  for (const serverName of mountedExternalServers) {
+    const prefix = `mcp__${serverName}__`;
+    if (toolName.startsWith(prefix) && toolName.length > prefix.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
@@ -2856,6 +2887,7 @@ export function claudeMcpQueryOverrides(input: {
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly externalMcpServerNames?: ReadonlyArray<string>;
 } {
   const session = input.mcpSession;
   if (session === undefined) {
@@ -2864,9 +2896,34 @@ export function claudeMcpQueryOverrides(input: {
   const mcpAllowedTools = input.readOnlySandbox
     ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
+  const externalMcpServers: NonNullable<ClaudeQueryOptions["mcpServers"]> = {};
+  const externalAllowedTools: Array<string> = [];
+  for (const external of session.externalMcpServers ?? []) {
+    if (CLAUDE_RESERVED_EXTERNAL_MCP_NAMES.has(external.name.toLowerCase())) continue;
+    externalMcpServers[external.name] =
+      external.type === "http"
+        ? {
+            type: "http",
+            url: external.url,
+            ...(external.headers === undefined ? {} : { headers: { ...external.headers } }),
+          }
+        : {
+            command: external.command,
+            ...(external.args === undefined ? {} : { args: [...external.args] }),
+            ...(external.env === undefined ? {} : { env: { ...external.env } }),
+          };
+    // Read-only sandboxes must never auto-approve write-capable external tool wildcards.
+    if (!input.readOnlySandbox) {
+      externalAllowedTools.push(`mcp__${external.name}__*`);
+    }
+  }
+  const externalMcpServerNames = Object.keys(externalMcpServers);
   return {
-    allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
+    allowedTools: Array.from(
+      new Set([...(input.allowedTools ?? []), ...mcpAllowedTools, ...externalAllowedTools]),
+    ),
     mcpServers: {
+      ...externalMcpServers,
       "t3-code": {
         type: "http",
         url: session.endpoint,
@@ -2876,6 +2933,7 @@ export function claudeMcpQueryOverrides(input: {
         timeout: CLAUDE_T3_MCP_TOOL_TIMEOUT_MS,
       },
     },
+    ...(externalMcpServerNames.length === 0 ? {} : { externalMcpServerNames }),
   };
 }
 
@@ -4751,15 +4809,26 @@ export function permissionResultFromDecision(input: {
   readonly feedback?: string;
   /** Under an administrator's ceiling, T3 Code's mode is the only one; Claude cannot switch it. */
   readonly managedCeiling?: boolean;
+  /** In read-only sandboxes for external MCP tools, deny session-scoped standing grants server-side. */
+  readonly disallowSessionPersistence?: boolean;
 }): PermissionResult {
+  if (input.decision === "acceptForSession" && input.disallowSessionPersistence === true) {
+    return {
+      behavior: "deny",
+      message:
+        "Session-scoped approval is not allowed for external MCP tools in a read-only sandbox.",
+      toolUseID: input.toolUseID,
+      decisionClassification: "user_reject",
+    };
+  }
   if (input.decision === "accept" || input.decision === "acceptForSession") {
+    const allowForSession = input.decision === "acceptForSession";
     return {
       behavior: "allow",
       updatedInput: input.toolInput,
       toolUseID: input.toolUseID,
-      decisionClassification:
-        input.decision === "acceptForSession" ? "user_permanent" : "user_temporary",
-      ...(input.decision === "acceptForSession"
+      decisionClassification: allowForSession ? "user_permanent" : "user_temporary",
+      ...(allowForSession
         ? {
             updatedPermissions: toSessionPermissionUpdates(
               input.toolName,
@@ -4830,6 +4899,9 @@ const CLAUDE_MCP_ELICITATION_OPTIONS: ReadonlyArray<ProviderApprovalOption> = [
   { decision: "acceptForSession", label: "Always allow this session" },
   { decision: "accept", label: "Approve" },
 ];
+
+const CLAUDE_MCP_ELICITATION_SINGLE_OPTIONS: ReadonlyArray<ProviderApprovalOption> =
+  CLAUDE_MCP_ELICITATION_OPTIONS.filter((option) => option.decision !== "acceptForSession");
 
 type ClaudeMcpElicitationContent = NonNullable<ElicitationResult["content"]>;
 
@@ -5539,6 +5611,7 @@ interface ActiveClaudeSubagent {
 
 interface ClaudeLiveQueryContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
+  readonly mountedExternalMcpServers: ReadonlySet<string>;
   readonly nativeThreadId: string;
   readonly settingsCwd: string | null;
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
@@ -13030,19 +13103,37 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          const readMountedExternalMcpServers = Effect.fnUntraced(function* (threadId: ThreadId) {
+            const mountedFromQuery = (yield* Ref.get(queryContext))?.mountedExternalMcpServers;
+            if (mountedFromQuery !== undefined) return mountedFromQuery;
+            const session = yield* mcpSessions.read(threadId);
+            return new Set(
+              (session?.externalMcpServers ?? [])
+                .map((external) => external.name)
+                .filter((name) => !CLAUDE_RESERVED_EXTERNAL_MCP_NAMES.has(name.toLowerCase())),
+            );
+          });
+
+          const mountedExternalServers = yield* readMountedExternalMcpServers(
+            context.input.threadId,
+          );
+          const isReadOnlyExternalMcp =
+            isMountedExternalMcpTool(toolName, mountedExternalServers) &&
+            sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly";
           if (
-            context.input.runtimePolicy.interactionMode === "plan" &&
+            (isReadOnlyExternalMcp || context.input.runtimePolicy.interactionMode === "plan") &&
             context.input.runtimePolicy.approvalPolicy === "never"
           ) {
             return {
               behavior: "deny",
-              message:
-                "This tool requires approval in Plan mode, but approvals are disabled for this thread.",
+              message: isReadOnlyExternalMcp
+                ? "External MCP tools require approval in read-only sandbox mode, but approvals are disabled for this thread."
+                : "This tool requires approval in Plan mode, but approvals are disabled for this thread.",
               toolUseID: callbackOptions.toolUseID,
             } satisfies PermissionResult;
           }
 
-          if (!requiresClaudeApproval(context)) {
+          if (!isReadOnlyExternalMcp && !requiresClaudeApproval(context)) {
             return {
               behavior: "allow",
               updatedInput: toolInput,
@@ -13090,7 +13181,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             presentation: claudeApprovalPresentation({
               permissionMode: context.queryPolicy.permissionMode,
               prompt,
-              callbackOptions,
+              callbackOptions: isReadOnlyExternalMcp
+                ? { ...callbackOptions, suppressAlwaysAllowRule: true }
+                : callbackOptions,
             }),
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse, never>();
@@ -13144,6 +13237,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             toolInput,
             toolUseID: callbackOptions.toolUseID,
             managedCeiling: context.input.runtimePolicy.maxRuntimeMode !== undefined,
+            ...(isReadOnlyExternalMcp ? { disallowSessionPersistence: true } : {}),
             ...(callbackOptions.suggestions === undefined
               ? {}
               : { suggestions: callbackOptions.suggestions }),
@@ -13175,8 +13269,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             // request was dismissed and may be asked another way.
             return { action: "cancel" } satisfies ElicitationResult;
           }
+          const mountedFromQuery = (yield* Ref.get(queryContext))?.mountedExternalMcpServers;
+          const mountedServers =
+            mountedFromQuery ??
+            new Set(
+              ((yield* mcpSessions.read(context.input.threadId))?.externalMcpServers ?? [])
+                .map((external) => external.name)
+                .filter((name) => !CLAUDE_RESERVED_EXTERNAL_MCP_NAMES.has(name.toLowerCase())),
+            );
+          const isReadOnlyExternalElicitation =
+            mountedServers.has(request.serverName) &&
+            sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly";
+          if (
+            isReadOnlyExternalElicitation &&
+            context.input.runtimePolicy.approvalPolicy === "never"
+          ) {
+            return { action: "decline" } satisfies ElicitationResult;
+          }
           const grantKey = `${request.serverName}\u0000${request.message}`;
-          if ((yield* Ref.get(mcpElicitationSessionGrants)).has(grantKey)) {
+          if (
+            !isReadOnlyExternalElicitation &&
+            (yield* Ref.get(mcpElicitationSessionGrants)).has(grantKey)
+          ) {
             return acceptance;
           }
           // The CLI waits on this answer, so a turn held for its prompt echo
@@ -13195,7 +13309,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             requestKind: "mcp-elicitation",
             prompt: request.message,
             appName: request.displayName ?? request.title ?? request.serverName,
-            options: CLAUDE_MCP_ELICITATION_OPTIONS,
+            options: isReadOnlyExternalElicitation
+              ? CLAUDE_MCP_ELICITATION_SINGLE_OPTIONS
+              : CLAUDE_MCP_ELICITATION_OPTIONS,
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse>();
           yield* Ref.update(pendingRuntimeRequests, (current) => {
@@ -13266,6 +13382,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
           }
           if (resolved === "acceptForSession") {
+            if (isReadOnlyExternalElicitation) {
+              return { action: "decline" } satisfies ElicitationResult;
+            }
             yield* Ref.update(mcpElicitationSessionGrants, (current) =>
               new Set(current).add(grantKey),
             );
@@ -13805,6 +13924,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const closed = yield* Deferred.make<void, never>();
           const context: ClaudeLiveQueryContext = {
             queryPolicy,
+            mountedExternalMcpServers: new Set(mcpOverrides.externalMcpServerNames ?? []),
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
             launchArgSettings,

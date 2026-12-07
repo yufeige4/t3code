@@ -2377,14 +2377,19 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   ): ReadonlyArray<EffectAcpSchema.McpServer> => {
     const mcpCapabilities = initializeResult.agentCapabilities?.mcpCapabilities;
     const acpServers = activationOptions?.acpMcpServers ?? options.acpMcpServers ?? [];
-    if (mcpCapabilities?.acp === true && acpServers.length > 0) {
-      return acpServers;
-    }
     const httpServers = activationOptions?.httpMcpServers ?? options.httpMcpServers ?? [];
+    const stdioServers = activationOptions?.mcpServers ?? options.mcpServers ?? [];
+    if (mcpCapabilities?.acp === true && acpServers.length > 0) {
+      const acpNames = new Set(acpServers.map((server) => server.name));
+      const candidateServers =
+        mcpCapabilities?.http === true && httpServers.length > 0 ? httpServers : stdioServers;
+      const extras = candidateServers.filter((server) => !acpNames.has(server.name));
+      return extras.length === 0 ? acpServers : [...acpServers, ...extras];
+    }
     if (mcpCapabilities?.http === true && httpServers.length > 0) {
       return httpServers;
     }
-    return activationOptions?.mcpServers ?? options.mcpServers ?? [];
+    return stdioServers;
   };
 
   const sessionSetupFields = (initializeResult: EffectAcpSchema.InitializeResponse) => {

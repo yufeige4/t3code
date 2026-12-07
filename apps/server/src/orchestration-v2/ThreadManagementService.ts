@@ -72,6 +72,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
@@ -656,6 +657,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -864,11 +866,87 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    ensureCommandTranscripts(command).pipe(
+  const shouldClearExternalMcpForCommand = (command: OrchestrationV2ServerCommand): boolean =>
+    command.type === "thread.settle" ||
+    command.type === "thread.auto-settle" ||
+    command.type === "thread.archive" ||
+    command.type === "thread.delete" ||
+    command.type === "thread.stop" ||
+    command.type === "queued-run.cancel";
+
+  const clearThreadExternalMcpIfNoActiveWork = Effect.fn(
+    "ThreadManagementService.clearThreadExternalMcpIfNoActiveWork",
+  )(function* (threadId: ThreadId, expectedGeneration: number, expectedInstanceId: string) {
+    if (Option.isNone(mcpSessions)) return;
+    const projection = yield* orchestrator.getThreadRecords(threadId, ["runs"]).pipe(
+      Effect.catchIf(
+        (error) =>
+          error._tag === "OrchestratorProjectionError" &&
+          typeof error.cause === "object" &&
+          error.cause !== null &&
+          "_tag" in error.cause &&
+          error.cause._tag === "ProjectionStoreThreadNotFoundError",
+        () => Effect.succeed({ runs: [] as ReadonlyArray<OrchestrationV2Run> }),
+      ),
+    );
+    const hasLiveOrQueued = projection.runs.some((run) => !isTerminalRunStatus(run.status));
+    if (!hasLiveOrQueued) {
+      yield* mcpSessions.value.clearExternalMcp(threadId, expectedGeneration, undefined, {
+        expectedInstanceId,
+      });
+    }
+  });
+
+  const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(
+    "ThreadManagementService.dispatch",
+  )(function* (command: OrchestrationV2ServerCommand) {
+    const capturedBinding =
+      Option.isSome(mcpSessions) &&
+      shouldClearExternalMcpForCommand(command) &&
+      "threadId" in command
+        ? yield* mcpSessions.value.readExternalMcpBinding(command.threadId)
+        : undefined;
+    const receipt = yield* ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
+    if (receipt.replayed !== true && Option.isSome(mcpSessions) && "threadId" in command) {
+      if (command.type === "thread.delete") {
+        yield* mcpSessions.value.clearExternalMcp(
+          command.threadId,
+          capturedBinding?.generation,
+          undefined,
+          {
+            expectedInstanceId:
+              capturedBinding?.instanceId ?? (yield* mcpSessions.value.getInstanceId()),
+            forgetFingerprint: true,
+            ...(capturedBinding === undefined ? { onlyIfUnbound: true } : {}),
+          },
+        );
+      } else if (capturedBinding !== undefined) {
+        if (
+          command.type === "thread.settle" ||
+          command.type === "thread.auto-settle" ||
+          command.type === "thread.archive" ||
+          command.type === "thread.stop"
+        ) {
+          yield* mcpSessions.value.clearExternalMcp(
+            command.threadId,
+            capturedBinding.generation,
+            undefined,
+            { expectedInstanceId: capturedBinding.instanceId },
+          );
+        } else if (command.type === "queued-run.cancel") {
+          yield* clearThreadExternalMcpIfNoActiveWork(
+            command.threadId,
+            capturedBinding.generation,
+            capturedBinding.instanceId,
+          );
+        }
+      }
+    }
+    return receipt;
+  });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -1422,6 +1500,16 @@ const make = Effect.gen(function* () {
       });
     }
     if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
+      if (Option.isSome(mcpSessions)) {
+        const captured = yield* mcpSessions.value.readExternalMcpBinding(input.threadId);
+        if (captured !== undefined) {
+          yield* clearThreadExternalMcpIfNoActiveWork(
+            input.threadId,
+            captured.generation,
+            captured.instanceId,
+          );
+        }
+      }
       return {
         type: "already_terminal",
         run: explicitRun as OrchestrationV2Run & {
@@ -1430,12 +1518,22 @@ const make = Effect.gen(function* () {
       } as const;
     }
     if (explicitRun?.status === "queued") {
+      const captured = Option.isSome(mcpSessions)
+        ? yield* mcpSessions.value.readExternalMcpBinding(input.threadId)
+        : undefined;
       const dispatch = yield* orchestrator.dispatch({
         type: "queued-run.cancel",
         commandId: input.commandId,
         threadId: input.threadId,
         runId: explicitRun.id,
       });
+      if (captured !== undefined) {
+        yield* clearThreadExternalMcpIfNoActiveWork(
+          input.threadId,
+          captured.generation,
+          captured.instanceId,
+        );
+      }
       return { type: "interrupt_requested", run: explicitRun, dispatch } as const;
     }
     const interruptibleRun = latestActiveRun(target);

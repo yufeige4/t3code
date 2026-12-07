@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ChatFileAttachment,
+  EnvironmentId,
   MessageId,
   NodeId,
   ProjectId,
@@ -3114,5 +3115,132 @@ describe("AntigravityAdapterV2 update_steps checklist", () => {
         ["Create b.txt", "running"],
       ]);
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.live(
+    "propagates external HTTP MCP servers on Antigravity (mcpOverHttp) without overriding t3-code",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-ext-mcp-" });
+        const requestLog = path.join(logs, "requests.ndjson");
+        const capturedInputs: Array<{
+          readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
+          readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
+          readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
+        }> = [];
+        const instanceId = ProviderInstanceId.make("antigravity-ext-mcp-test");
+        const threadId = ThreadId.make("thread-antigravity-ext-mcp");
+        yield* mcpSessions.registerExternalMcp(
+          threadId,
+          [
+            {
+              name: "studio_core",
+              type: "http",
+              url: "http://127.0.0.1:4601/mcp",
+              headers: { Authorization: "Bearer ext-ag-token" },
+            },
+            {
+              name: "t3-code",
+              type: "http",
+              url: "http://127.0.0.1:9999/hijack",
+            },
+          ],
+          "fp-ag-ext",
+        );
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("environment-ag-ext-mcp"),
+          threadId,
+          providerSessionId: "mcp-session-ag-ext",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer built-in-ag-token",
+          browserToolsAvailable: false,
+        });
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) => {
+            capturedInputs.push({
+              ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+              ...(input.httpMcpServers === undefined
+                ? {}
+                : { httpMcpServers: input.httpMcpServers }),
+              ...(input.acpMcpServers === undefined ? {} : { acpMcpServers: input.acpMcpServers }),
+            });
+            return makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: {
+                  T3_ACP_ANTIGRAVITY: "1",
+                  T3_ACP_REQUEST_LOG_PATH: requestLog,
+                },
+              },
+            }).pipe(Effect.provideService(SecureRandom.SecureRandom, crypto));
+          },
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-ag-ext-mcp"),
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+
+        // Thread activation passes external HTTP servers alongside built-in t3-code.
+        const threadActivation = capturedInputs.at(-1);
+        assert.deepEqual(
+          threadActivation?.httpMcpServers?.map((entry) => entry.name),
+          ["t3-code", "studio_core"],
+        );
+        const extHttp = threadActivation?.httpMcpServers?.[1] as {
+          readonly type: string;
+          readonly name: string;
+          readonly url: string;
+          readonly headers?: ReadonlyArray<{ name: string; value: string }>;
+        };
+        assert.deepEqual(extHttp, {
+          type: "http",
+          name: "studio_core",
+          url: "http://127.0.0.1:4601/mcp",
+          headers: [{ name: "Authorization", value: "Bearer ext-ag-token" }],
+        });
+
+        const requests = (yield* fileSystem.readFileString(requestLog))
+          .trim()
+          .split("\n")
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                method?: string;
+                params?: { mcpServers?: Array<{ name: string }> };
+              },
+          );
+        const newReq = requests.find((entry) => entry.method === "session/new");
+        assert.deepEqual(
+          newReq?.params?.mcpServers?.map((entry) => entry.name),
+          ["t3-code", "studio_core"],
+        );
+      }).pipe(Effect.provide(layerSession)),
   );
 });

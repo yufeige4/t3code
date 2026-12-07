@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - a directory junction needs no privilege on Windows.
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   GitCommandError,
@@ -46,6 +46,7 @@ import * as Repositories from "../../../sourceControl/SourceControlRepositorySer
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ProjectHandlers from "./handlers.ts";
 import { ProjectToolkit } from "./tools.ts";
@@ -66,6 +67,9 @@ const clientLaunchHarness = (input: {
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
+  readonly mcpInjectionAllowedOrigins?: ReadonlyArray<string>;
+  readonly mcpInjectionAllowedCommands?: ReadonlyArray<string>;
+  readonly beforeLaunch?: (launch: ThreadLaunch.ThreadLaunchInput) => Effect.Effect<void>;
 }) => {
   const projectId = ProjectId.make("project:client-target");
   const modelSelection = {
@@ -92,6 +96,12 @@ const clientLaunchHarness = (input: {
       ...(input.defaultThreadEnvMode === undefined
         ? {}
         : { defaultThreadEnvMode: input.defaultThreadEnvMode }),
+      ...(input.mcpInjectionAllowedOrigins === undefined
+        ? {}
+        : { mcpInjectionAllowedOrigins: [...input.mcpInjectionAllowedOrigins] }),
+      ...(input.mcpInjectionAllowedCommands === undefined
+        ? {}
+        : { mcpInjectionAllowedCommands: [...input.mcpInjectionAllowedCommands] }),
       ...(input.overrideModel === undefined
         ? {}
         : {
@@ -137,11 +147,14 @@ const clientLaunchHarness = (input: {
     }),
     Layer.mock(ThreadLaunch.ThreadLaunchService)({
       checkWorktreeBase: input.checkWorktreeBase ?? (() => Effect.void),
-      launch: (launch) => {
-        input.launched.push(launch);
-        if (input.refusedByCeiling) {
-          return Effect.fail(
-            new ThreadLaunch.ThreadLaunchError({
+      launch: (launch) =>
+        Effect.gen(function* () {
+          input.launched.push(launch);
+          if (input.beforeLaunch !== undefined) {
+            yield* input.beforeLaunch(launch);
+          }
+          if (input.refusedByCeiling) {
+            return yield* new ThreadLaunch.ThreadLaunchError({
               operation: "create-thread",
               commandId: launch.commandId,
               projectId: launch.projectId,
@@ -153,23 +166,22 @@ const clientLaunchHarness = (input: {
                 maxRuntimeMode: "approval-required",
                 organization: "Example Corp",
               }),
-            }),
-          );
-        }
-        return Effect.succeed({
-          threadId: launch.threadId,
-          projection: {
-            thread: {
-              id: launch.threadId,
-              projectId: launch.projectId,
-              title: launch.title,
-              modelSelection: launch.modelSelection,
+            });
+          }
+          return {
+            threadId: launch.threadId,
+            projection: {
+              thread: {
+                id: launch.threadId,
+                projectId: launch.projectId,
+                title: launch.title,
+                modelSelection: launch.modelSelection,
+              },
+              runs: [],
             },
-            runs: [],
-          },
-          resumed: false,
-        } as unknown as ThreadLaunch.ThreadLaunchResult);
-      },
+            resumed: false,
+          } as unknown as ThreadLaunch.ThreadLaunchResult;
+        }),
     }),
     Layer.mock(Project.ProjectService)({
       getById: (id) =>
@@ -1384,3 +1396,673 @@ it.effect("a project update or create that is refused tells the agent why", () =
     expect(dropped.at(-1)?.result).toMatchObject({ code: "invalid_request" });
   }),
 );
+
+describe("t3_thread_launch external mcpServers injection", () => {
+  const localInjectScope = (
+    overrides?: Partial<
+      Pick<McpInvocationContext.McpInvocationScope, "thread" | "client" | "capabilities">
+    >,
+  ): Pick<McpInvocationContext.McpInvocationScope, "thread" | "client" | "capabilities"> => ({
+    thread: undefined,
+    client: {
+      sessionId: "control-plane-1",
+      label: "My-Super-Agent",
+      access: "full-access",
+      linked: false,
+    },
+    capabilities: new Set(["orchestration", "mcp.inject"] as const),
+    ...overrides,
+  });
+
+  it.effect(
+    "validates caller scope, names, loopback vs allowlist transports, limits, control chars, and secret redaction",
+    () =>
+      Effect.gen(function* () {
+        const loopback = yield* ProjectHandlers.validateExternalMcpServers(localInjectScope(), [
+          {
+            name: "studio_core",
+            type: "streamable-http",
+            url: "http://127.0.0.1:4100/mcp",
+            headers: { Authorization: "Bearer secret-loopback" },
+          },
+          { name: "local_host", type: "http", url: "http://localhost:4101/mcp" },
+          { name: "v6_loopback", type: "http", url: "http://[::1]:4102/mcp" },
+        ]);
+        expect(loopback).toEqual([
+          {
+            name: "studio_core",
+            type: "http",
+            url: "http://127.0.0.1:4100/mcp",
+            headers: { Authorization: "Bearer secret-loopback" },
+          },
+          { name: "local_host", type: "http", url: "http://localhost:4101/mcp" },
+          { name: "v6_loopback", type: "http", url: "http://[::1]:4102/mcp" },
+        ]);
+
+        // Denied without mcp.inject, on linked client, or from within a thread.
+        for (const deniedScope of [
+          localInjectScope({ capabilities: new Set(["orchestration"] as const) }),
+          localInjectScope({
+            client: { sessionId: "s", label: "peer", access: "full-access", linked: true },
+          }),
+          localInjectScope({
+            thread: {
+              threadId: ThreadId.make("thread-caller"),
+              providerSessionId: "session-caller",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+            client: undefined,
+          }),
+        ]) {
+          const failure = yield* ProjectHandlers.validateExternalMcpServers(deniedScope, [
+            { name: "ext", type: "http", url: "http://127.0.0.1:4100/mcp" },
+          ]).pipe(Effect.flip);
+          expect(failure.code).toBe("capability_denied");
+        }
+
+        // Non-loopback HTTP & stdio denied by default, allowed only via explicit allowlist.
+        const remoteHttp = [
+          {
+            name: "remote_srv",
+            type: "http" as const,
+            url: "https://mcp.remote.example/mcp",
+            headers: { Authorization: "Bearer top-secret-token" },
+          },
+        ];
+        const remoteDenied = yield* ProjectHandlers.validateExternalMcpServers(
+          localInjectScope(),
+          remoteHttp,
+          {},
+        ).pipe(Effect.flip);
+        expect(remoteDenied.code).toBe("capability_denied");
+        expect(remoteDenied.message).toContain("MCP_TRANSPORT_DENIED");
+        expect(remoteDenied.message).not.toContain("top-secret-token");
+
+        const remoteAllowed = yield* ProjectHandlers.validateExternalMcpServers(
+          localInjectScope(),
+          remoteHttp,
+          { allowedOrigins: new Set(["https://mcp.remote.example"]) },
+        );
+        expect(remoteAllowed).toHaveLength(1);
+
+        const stdioServer = [
+          {
+            name: "local_bin",
+            type: "stdio" as const,
+            command: "/usr/local/bin/my-mcp",
+            args: ["--port", "0"],
+            env: { API_KEY: "env-secret-123" },
+          },
+        ];
+        const stdioDenied = yield* ProjectHandlers.validateExternalMcpServers(
+          localInjectScope(),
+          stdioServer,
+          {},
+        ).pipe(Effect.flip);
+        expect(stdioDenied.code).toBe("capability_denied");
+        expect(stdioDenied.message).toContain("MCP_TRANSPORT_DENIED");
+        expect(stdioDenied.message).not.toContain("env-secret-123");
+
+        const stdioAllowed = yield* ProjectHandlers.validateExternalMcpServers(
+          localInjectScope(),
+          stdioServer,
+          { allowedCommands: ProjectHandlers.normalizeAllowedCommands(["/usr/local/bin/my-mcp"]) },
+        );
+        expect(stdioAllowed).toEqual([
+          {
+            name: "local_bin",
+            type: "stdio",
+            command: "/usr/local/bin/my-mcp",
+            args: ["--port", "0"],
+            env: { API_KEY: "env-secret-123" },
+          },
+        ]);
+
+        // Allowlist normalizers ignore bare hostnames, paths/queries, bare commands, and `..` segments.
+        expect(
+          Array.from(
+            ProjectHandlers.normalizeAllowedOrigins([
+              "mcp.remote.example",
+              "https://mcp.remote.example/mcp",
+              "https://user:pass@mcp.remote.example",
+              "ftp://mcp.remote.example",
+              "https://mcp.remote.example/",
+            ]),
+          ),
+        ).toEqual(["https://mcp.remote.example"]);
+        expect(ProjectHandlers.normalizeExternalMcpCommand("my-mcp")).toBeNull();
+        expect(
+          ProjectHandlers.normalizeExternalMcpCommand("/usr/local/bin/../bin/my-mcp"),
+        ).toBeNull();
+        expect(
+          ProjectHandlers.normalizeAllowedCommands([
+            "relative/path/my-mcp",
+            "/usr/local/../bad/my-mcp",
+            "/usr/local/bin/my-mcp",
+          ]).size,
+        ).toBe(1);
+
+        // Dangerous stdio env vars remain blocked even when command is allowlisted.
+        for (const dangerousEnv of [
+          { NODE_OPTIONS: "--require=/tmp/evil.js" },
+          { LD_PRELOAD: "/tmp/evil.so" },
+          { ELECTRON_RUN_AS_NODE: "1" },
+          { PATH: "/tmp/evil" },
+        ]) {
+          const blockedEnv = yield* ProjectHandlers.validateExternalMcpServers(
+            localInjectScope(),
+            [
+              {
+                name: "local_bin",
+                type: "stdio",
+                command: "/usr/local/bin/my-mcp",
+                env: dangerousEnv,
+              },
+            ],
+            {
+              allowedCommands: ProjectHandlers.normalizeAllowedCommands(["/usr/local/bin/my-mcp"]),
+            },
+          ).pipe(Effect.flip);
+          expect(blockedEnv.code).toBe("capability_denied");
+        }
+
+        // Reserved, invalid, duplicate, oversized, userinfo, control chars.
+        for (const reserved of [
+          "t3-code",
+          "t3_code",
+          "t3-code-direct",
+          "t3_code_direct",
+          "bad.name",
+          "bad__name",
+        ]) {
+          const failure = yield* ProjectHandlers.validateExternalMcpServers(localInjectScope(), [
+            { name: reserved, type: "http", url: "http://127.0.0.1:4100/mcp" },
+          ]).pipe(Effect.flip);
+          expect(failure.code).toBe("invalid_request");
+        }
+        const dup = yield* ProjectHandlers.validateExternalMcpServers(localInjectScope(), [
+          { name: "Ext", type: "http", url: "http://127.0.0.1:4100/mcp" },
+          { name: "ext", type: "http", url: "http://127.0.0.1:4101/mcp" },
+        ]).pipe(Effect.flip);
+        expect(dup.code).toBe("invalid_request");
+
+        const tooMany = yield* ProjectHandlers.validateExternalMcpServers(
+          localInjectScope(),
+          Array.from({ length: 9 }, (_, i) => ({
+            name: `srv_${i}`,
+            type: "http" as const,
+            url: `http://127.0.0.1:${4100 + i}/mcp`,
+          })),
+        ).pipe(Effect.flip);
+        expect(tooMany.code).toBe("invalid_request");
+
+        const userinfo = yield* ProjectHandlers.validateExternalMcpServers(localInjectScope(), [
+          { name: "ext", type: "http", url: "http://user:pass-secret@127.0.0.1:4100/mcp" },
+        ]).pipe(Effect.flip);
+        expect(userinfo.code).toBe("invalid_request");
+        expect(userinfo.message).not.toContain("pass-secret");
+
+        const badHeader = yield* ProjectHandlers.validateExternalMcpServers(localInjectScope(), [
+          {
+            name: "ext",
+            type: "http",
+            url: "http://127.0.0.1:4100/mcp",
+            headers: { "X-Bad": "val\r\nInjected: 1" },
+          },
+        ]).pipe(Effect.flip);
+        expect(badHeader.code).toBe("invalid_request");
+        expect(badHeader.message).not.toContain("Injected");
+      }),
+  );
+
+  it.effect(
+    "enforces mcp.inject end-to-end on t3_thread_launch, keeps ThreadLaunchInput secret-free, enforces replay fingerprint, and rolls back on launch error",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+        const baseHarness = clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          defaultRuntimeMode: "full-access",
+          launched,
+        });
+
+        const runLaunch = (
+          args: Record<string, unknown>,
+          scopeOverrides: Partial<McpInvocationContext.McpInvocationScope>,
+          refusedByCeiling?: true,
+        ) =>
+          Effect.gen(function* () {
+            const harness =
+              refusedByCeiling === undefined
+                ? baseHarness
+                : clientLaunchHarness({
+                    runtimeModeCeiling: "full-access",
+                    defaultRuntimeMode: "full-access",
+                    launched,
+                    refusedByCeiling,
+                  });
+            const scopedDeps = Layer.merge(
+              harness.dependencies,
+              Layer.succeed(McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("environment"),
+                requestNamespace: "client:ext-mcp",
+                thread: undefined,
+                client: {
+                  sessionId: "ext-mcp-client",
+                  label: "My-Super-Agent",
+                  access: "full-access",
+                  linked: false,
+                },
+                issuedAt: 0,
+                capabilities: new Set(["orchestration", "mcp.inject"] as const),
+                ...scopeOverrides,
+              }),
+            );
+            const toolkit = yield* ProjectToolkit.pipe(
+              Effect.provide(
+                McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                  Layer.provide(scopedDeps),
+                ),
+              ),
+            );
+            return (yield* toolkit
+              .handle("t3_thread_launch", { projectId: harness.projectId, ...args } as never)
+              .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(scopedDeps))).at(-1)?.result;
+          });
+
+        // Missing mcp.inject allows plain launch without mcpServers, denies launch with mcpServers.
+        const plainOk = yield* runLaunch(
+          { title: "Plain", message: "Hi", clientRequestId: "req-plain" },
+          { capabilities: new Set(["orchestration"] as const) },
+        );
+        expect(plainOk).toMatchObject({ projectId: baseHarness.projectId });
+        expect(launched).toHaveLength(1);
+
+        const missingCap = yield* runLaunch(
+          {
+            title: "Denied",
+            message: "Hi",
+            clientRequestId: "req-no-cap",
+            mcpServers: [{ name: "studio_core", type: "http", url: "http://127.0.0.1:4123/mcp" }],
+          },
+          { capabilities: new Set(["orchestration"] as const) },
+        );
+        expect(missingCap).toMatchObject({ code: "capability_denied" });
+        expect(launched).toHaveLength(1);
+
+        // Authorized local injection stores normalized server in McpProviderSessions, never in ThreadLaunchInput.
+        const extPayload = [
+          {
+            name: "studio_core",
+            type: "streamable-http",
+            url: "http://127.0.0.1:4123/mcp",
+            headers: { Authorization: "Bearer lease-token-1" },
+          },
+        ];
+        const injectedOk = yield* runLaunch(
+          {
+            title: "WithExt",
+            message: "Run",
+            clientRequestId: "req-ext-1",
+            mcpServers: extPayload,
+          },
+          {},
+        );
+        expect(injectedOk).toMatchObject({ projectId: baseHarness.projectId });
+        expect(launched).toHaveLength(2);
+        const launchedThreadId = launched[1]!.threadId!;
+        expect(launchedThreadId).toBeDefined();
+        expect(JSON.stringify(launched[1])).not.toContain("lease-token-1");
+        expect(JSON.stringify(launched[1])).not.toContain("studio_core");
+        expect(yield* mcpSessions.readExternalMcp(launchedThreadId)).toEqual([
+          {
+            name: "studio_core",
+            type: "http",
+            url: "http://127.0.0.1:4123/mcp",
+            headers: { Authorization: "Bearer lease-token-1" },
+          },
+        ]);
+
+        const genBeforeReplay = (yield* mcpSessions.readExternalMcpBinding(launchedThreadId))
+          ?.generation;
+        expect(genBeforeReplay).toBeDefined();
+
+        // Replay with identical payload succeeds without overwriting the registered binding.
+        const replaySame = yield* runLaunch(
+          {
+            title: "WithExt",
+            message: "Run",
+            clientRequestId: "req-ext-1",
+            mcpServers: extPayload,
+          },
+          {},
+        );
+        expect(replaySame).toMatchObject({ threadId: launchedThreadId });
+        expect((yield* mcpSessions.readExternalMcpBinding(launchedThreadId))?.generation).toBe(
+          genBeforeReplay,
+        );
+        const launchCountAfterReplay = launched.length;
+
+        // Replay with modified payload or explicit [] must fail invalid_request before launchThread.
+        const replayMismatch = yield* runLaunch(
+          {
+            title: "WithExt",
+            message: "Run",
+            clientRequestId: "req-ext-1",
+            mcpServers: [
+              {
+                name: "studio_core",
+                type: "http",
+                url: "http://127.0.0.1:4123/mcp",
+                headers: { Authorization: "Bearer DIFFERENT" },
+              },
+            ],
+          },
+          {},
+        );
+        expect(replayMismatch).toMatchObject({ code: "invalid_request" });
+        expect(launched).toHaveLength(launchCountAfterReplay);
+
+        const replayEmpty = yield* runLaunch(
+          {
+            title: "WithExt",
+            message: "Run",
+            clientRequestId: "req-ext-1",
+            mcpServers: [],
+          },
+          {},
+        );
+        expect(replayEmpty).toMatchObject({ code: "invalid_request" });
+        expect(launched).toHaveLength(launchCountAfterReplay);
+        expect((yield* mcpSessions.readExternalMcp(launchedThreadId))?.[0]?.name).toBe(
+          "studio_core",
+        );
+
+        // Launch failure rolls back the registered external MCP binding via generation.
+        const rollbackFailure = yield* runLaunch(
+          {
+            title: "Rollback",
+            message: "Fail",
+            clientRequestId: "req-ext-rollback",
+            mcpServers: extPayload,
+          },
+          {},
+          true,
+        );
+        expect(rollbackFailure).toMatchObject({ code: "invalid_request" });
+        const failedThreadId = launched.at(-1)!.threadId!;
+        expect(failedThreadId).toBeDefined();
+        expect(failedThreadId).not.toBe(launchedThreadId);
+        expect(yield* mcpSessions.readExternalMcp(failedThreadId)).toBeUndefined();
+
+        // Replay with omitted mcpServers also fails invalid_request before launchThread.
+        const replayOmitted = yield* runLaunch(
+          {
+            title: "WithExt",
+            message: "Run",
+            clientRequestId: "req-ext-1",
+          },
+          {},
+        );
+        expect(replayOmitted).toMatchObject({ code: "invalid_request" });
+        expect(launched).toHaveLength(launchCountAfterReplay + 1);
+      }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
+  it.effect(
+    "wires ServerSettings allowlists into t3_thread_launch and rolls back external MCP on fiber interruption and concurrent clientRequestId conflicts",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const launchStarted = yield* Deferred.make<ThreadId>();
+        const releaseLaunch = yield* Deferred.make<void>();
+        const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+
+        const runWithHarness = (
+          harness: ReturnType<typeof clientLaunchHarness>,
+          args: Record<string, unknown>,
+        ) =>
+          Effect.gen(function* () {
+            const scopedDeps = Layer.merge(
+              harness.dependencies,
+              Layer.succeed(McpInvocationContext.McpInvocationContext, {
+                environmentId: EnvironmentId.make("environment"),
+                requestNamespace: "client:ext-settings",
+                thread: undefined,
+                client: {
+                  sessionId: "ext-settings-client",
+                  label: "My-Super-Agent",
+                  access: "full-access",
+                  linked: false,
+                },
+                issuedAt: 0,
+                capabilities: new Set(["orchestration", "mcp.inject"] as const),
+              }),
+            );
+            const toolkit = yield* ProjectToolkit.pipe(
+              Effect.provide(
+                McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+                  Layer.provide(scopedDeps),
+                ),
+              ),
+            );
+            return (yield* toolkit
+              .handle("t3_thread_launch", { projectId: harness.projectId, ...args } as never)
+              .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(scopedDeps))).at(-1)?.result;
+          });
+
+        // ServerSettings allowlists authorize matching remote origin and stdio path.
+        const settingsHarness = clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          defaultRuntimeMode: "full-access",
+          launched,
+          mcpInjectionAllowedOrigins: ["https://mcp.remote.example"],
+          mcpInjectionAllowedCommands: ["/usr/local/bin/my-mcp"],
+        });
+        const settingsOk = yield* runWithHarness(settingsHarness, {
+          title: "SettingsAllowed",
+          message: "Run",
+          clientRequestId: "req-settings-ok",
+          mcpServers: [
+            { name: "remote_srv", type: "http", url: "https://mcp.remote.example/mcp" },
+            { name: "local_bin", type: "stdio", command: "/usr/local/bin/my-mcp" },
+          ],
+        });
+        expect(settingsOk).toMatchObject({ projectId: settingsHarness.projectId });
+        const settingsThreadId = launched[0]!.threadId!;
+        expect(yield* mcpSessions.readExternalMcp(settingsThreadId)).toHaveLength(2);
+
+        // Interrupting t3_thread_launch mid-flight cleans up the claimed external MCP binding.
+        const blockingHarness = clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          defaultRuntimeMode: "full-access",
+          launched,
+          beforeLaunch: (launch) =>
+            Deferred.succeed(launchStarted, launch.threadId!).pipe(
+              Effect.andThen(Deferred.await(releaseLaunch)),
+            ),
+        });
+        const blockingFiber = yield* runWithHarness(blockingHarness, {
+          title: "InterruptRollback",
+          message: "Run",
+          clientRequestId: "req-interrupt-rollback",
+          mcpServers: [{ name: "studio_core", type: "http", url: "http://127.0.0.1:4199/mcp" }],
+        }).pipe(Effect.forkChild);
+        const interruptedThreadId = yield* Deferred.await(launchStarted);
+        expect(yield* mcpSessions.readExternalMcp(interruptedThreadId)).toHaveLength(1);
+        yield* Fiber.interrupt(blockingFiber);
+        expect(yield* mcpSessions.readExternalMcp(interruptedThreadId)).toBeUndefined();
+
+        // Concurrent mismatched clientRequestId on the same thread rejects conflict without overwriting binding.
+        const raceStarted = yield* Deferred.make<void>();
+        const raceGate = yield* Deferred.make<void>();
+        const raceHarness = clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          defaultRuntimeMode: "full-access",
+          launched,
+          beforeLaunch: () =>
+            Deferred.succeed(raceStarted, undefined).pipe(Effect.andThen(Deferred.await(raceGate))),
+        });
+        const raceA = yield* runWithHarness(raceHarness, {
+          title: "Race",
+          message: "A",
+          clientRequestId: "req-ext-race",
+          mcpServers: [{ name: "srv_a", type: "http", url: "http://127.0.0.1:4201/mcp" }],
+        }).pipe(Effect.forkChild);
+        yield* Deferred.await(raceStarted);
+        const raceMismatch = yield* runWithHarness(raceHarness, {
+          title: "Race",
+          message: "B",
+          clientRequestId: "req-ext-race",
+          mcpServers: [{ name: "srv_b", type: "http", url: "http://127.0.0.1:4202/mcp" }],
+        });
+        expect(raceMismatch).toMatchObject({ code: "invalid_request" });
+        yield* Deferred.succeed(raceGate, undefined);
+        const raceAResult = yield* Fiber.join(raceA);
+        expect(raceAResult).toMatchObject({ projectId: raceHarness.projectId });
+
+        // Concurrent empty-first launch blocks late non-empty mcpServers injection with the same clientRequestId.
+        const emptyRaceStarted = yield* Deferred.make<void>();
+        const emptyRaceGate = yield* Deferred.make<void>();
+        const emptyRaceHarness = clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          defaultRuntimeMode: "full-access",
+          launched,
+          beforeLaunch: () =>
+            Deferred.succeed(emptyRaceStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(emptyRaceGate)),
+            ),
+        });
+        const emptyFirst = yield* runWithHarness(emptyRaceHarness, {
+          title: "EmptyRace",
+          message: "Empty",
+          clientRequestId: "req-empty-race",
+        }).pipe(Effect.forkChild);
+        yield* Deferred.await(emptyRaceStarted);
+        const lateInjectConflict = yield* runWithHarness(emptyRaceHarness, {
+          title: "EmptyRace",
+          message: "Empty",
+          clientRequestId: "req-empty-race",
+          mcpServers: [{ name: "srv_late", type: "http", url: "http://127.0.0.1:4203/mcp" }],
+        });
+        expect(lateInjectConflict).toMatchObject({ code: "invalid_request" });
+        yield* Deferred.succeed(emptyRaceGate, undefined);
+        const emptyFirstResult = yield* Fiber.join(emptyFirst);
+        expect(emptyFirstResult).toMatchObject({ projectId: emptyRaceHarness.projectId });
+        const emptyFirstThreadId = launched.at(-1)!.threadId!;
+        expect(yield* mcpSessions.readExternalMcp(emptyFirstThreadId)).toBeUndefined();
+
+        // Identical empty retry after completion still replays cleanly without conflict,
+        // and ordinary launches retain zero empty-binding placeholders in McpProviderSessions.
+        expect(yield* mcpSessions.readExternalMcpBinding(emptyFirstThreadId)).toBeUndefined();
+        const emptyReplay = yield* runWithHarness(emptyRaceHarness, {
+          title: "EmptyRace",
+          message: "Empty",
+          clientRequestId: "req-empty-race",
+        });
+        expect(emptyReplay).toMatchObject({ threadId: emptyFirstThreadId });
+        expect(yield* mcpSessions.readExternalMcpBinding(emptyFirstThreadId)).toBeUndefined();
+
+        // Sequential non-empty replay on an ordinary clientRequestId-launched thread is rejected.
+        const lateSequentialInject = yield* runWithHarness(emptyRaceHarness, {
+          title: "EmptyRace",
+          message: "Empty",
+          clientRequestId: "req-empty-race",
+          mcpServers: [{ name: "srv_seq_late", type: "http", url: "http://127.0.0.1:4204/mcp" }],
+        });
+        expect(lateSequentialInject).toMatchObject({ code: "invalid_request" });
+        expect(yield* mcpSessions.readExternalMcpBinding(emptyFirstThreadId)).toBeUndefined();
+
+        // Unbinding a launched thread preserves replay fingerprint without restoring revoked credentials.
+        const settledExt = yield* mcpSessions.readExternalMcpBinding(settingsThreadId);
+        expect(settledExt).toBeDefined();
+        yield* mcpSessions.clearExternalMcp(settingsThreadId, settledExt!.generation, undefined, {
+          expectedInstanceId: settledExt!.instanceId,
+        });
+        expect(yield* mcpSessions.readExternalMcp(settingsThreadId)).toBeUndefined();
+        const replayAfterClearSame = yield* runWithHarness(settingsHarness, {
+          title: "SettingsAllowed",
+          message: "Run",
+          clientRequestId: "req-settings-ok",
+          mcpServers: [
+            { name: "remote_srv", type: "http", url: "https://mcp.remote.example/mcp" },
+            { name: "local_bin", type: "stdio", command: "/usr/local/bin/my-mcp" },
+          ],
+        });
+        expect(replayAfterClearSame).toMatchObject({ threadId: settingsThreadId });
+        expect(yield* mcpSessions.readExternalMcp(settingsThreadId)).toBeUndefined();
+        expect(yield* mcpSessions.readExternalMcpBinding(settingsThreadId)).toBeUndefined();
+
+        const replayAfterClearOmitted = yield* runWithHarness(settingsHarness, {
+          title: "SettingsAllowed",
+          message: "Run",
+          clientRequestId: "req-settings-ok",
+        });
+        expect(replayAfterClearOmitted).toMatchObject({ code: "invalid_request" });
+
+        // 24 ordinary launches (12 without clientRequestId + 12 with unique clientRequestIds) leave 0 retained bindings.
+        for (let i = 0; i < 24; i += 1) {
+          const countBefore = launched.length;
+          const plainRes = yield* runWithHarness(emptyRaceHarness, {
+            title: `Plain-${i}`,
+            message: `Hi-${i}`,
+            ...(i >= 12 ? { clientRequestId: `req-plain-sweep-${i}` } : {}),
+          });
+          expect(plainRes).toMatchObject({ projectId: emptyRaceHarness.projectId });
+          expect(launched).toHaveLength(countBefore + 1);
+          const launchedId = launched.at(-1)!.threadId!;
+          expect(yield* mcpSessions.readExternalMcpBinding(launchedId)).toBeUndefined();
+        }
+
+        // Scratch launch with policy-rejected mcpServers fails before ensureScratchProject runs.
+        let ensureScratchCalls = 0;
+        const scratchGuardDeps = Layer.mergeAll(
+          clientLaunchHarness({
+            runtimeModeCeiling: "full-access",
+            defaultRuntimeMode: "full-access",
+            launched,
+            mcpInjectionAllowedOrigins: ["https://mcp.remote.example"],
+          }).dependencies,
+          Layer.succeed(McpInvocationContext.McpInvocationContext, {
+            environmentId: EnvironmentId.make("environment"),
+            requestNamespace: "client:ext-scratch-guard",
+            thread: undefined,
+            client: {
+              sessionId: "ext-scratch-guard-client",
+              label: "My-Super-Agent",
+              access: "full-access",
+              linked: false,
+            },
+            issuedAt: 0,
+            capabilities: new Set(["orchestration", "mcp.inject"] as const),
+          }),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+            ensureScratchProject: Effect.sync(() => {
+              ensureScratchCalls += 1;
+              return { projectId: ProjectId.make("project:scratch-unused") } as never;
+            }),
+          }),
+        );
+        const scratchToolkit = yield* ProjectToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+              Layer.provide(scratchGuardDeps),
+            ),
+          ),
+        );
+        const blockedScratch = (yield* scratchToolkit
+          .handle("t3_thread_launch", {
+            scratch: true,
+            title: "BlockedScratch",
+            message: "Run",
+            mcpServers: [{ name: "denied_srv", type: "http", url: "https://denied.example/mcp" }],
+          } as never)
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(scratchGuardDeps))).at(-1)?.result;
+        expect(blockedScratch).toMatchObject({ code: "capability_denied" });
+        expect(ensureScratchCalls).toBe(0);
+      }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+});

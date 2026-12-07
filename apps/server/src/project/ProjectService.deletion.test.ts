@@ -2,12 +2,14 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   type OrchestrationV2AppThread,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -570,4 +572,96 @@ it.effect.each([
         });
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect(
+  "captures child MCP credentials, external bindings, and unbound fingerprints during cascade project deletion",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const mcpInstanceId = yield* mcpSessions.getInstanceId();
+      const projectId = ProjectId.make("project:cascade-mcp-cleanup");
+      const boundThreadId = ThreadId.make("thread:cascade-bound");
+      const unboundThreadId = ThreadId.make("thread:cascade-unbound");
+      const commandId = CommandId.make("command:cascade-mcp-delete");
+      yield* seedProject(projectId);
+
+      const extBinding = yield* mcpSessions.registerExternalMcp(
+        boundThreadId,
+        [{ name: "ext-cascade", type: "http", url: "http://127.0.0.1:4195/mcp" }],
+        "fp-cascade-bound",
+      );
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-cascade"),
+        threadId: boundThreadId,
+        providerSessionId: "cred-cascade-bound",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1/mcp",
+        authorizationHeader: "Bearer cascade-bound",
+        browserToolsAvailable: false,
+      });
+
+      const unboundClaim = yield* mcpSessions.claimOrVerifyExternalMcp(unboundThreadId, {
+        replaying: false,
+        servers: [{ name: "ext-cascade-unbound", type: "http", url: "http://127.0.0.1:4196/mcp" }],
+        fingerprint: "fp-cascade-unbound",
+      });
+      assert.strictEqual(unboundClaim.status, "claimed");
+      if (unboundClaim.status === "claimed") {
+        yield* mcpSessions.clearExternalMcp(unboundThreadId, unboundClaim.generation, undefined, {
+          expectedInstanceId: unboundClaim.instanceId,
+        });
+      }
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-cascade"),
+        threadId: unboundThreadId,
+        providerSessionId: "cred-cascade-unbound",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1/mcp",
+        authorizationHeader: "Bearer cascade-unbound",
+        browserToolsAvailable: false,
+      });
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const service = yield* ProjectService.make;
+        yield* eventSink.write({
+          events: [
+            nativeThreadCreated(projectId, boundThreadId),
+            nativeThreadCreated(projectId, unboundThreadId),
+          ],
+        });
+        yield* service.delete({ commandId, projectId, force: true });
+      }).pipe(Effect.provide(layerServices));
+
+      const cleanupRows = yield* sql<{
+        readonly thread_id: string;
+        readonly payload_json: string;
+      }>`
+        SELECT thread_id, payload_json
+        FROM orchestration_v2_effect_outbox
+        WHERE thread_id IN (${boundThreadId}, ${unboundThreadId})
+          AND effect_type = 'terminal.cleanup'
+      `;
+      assert.lengthOf(cleanupRows, 2);
+      const byThread = new Map<string, unknown>();
+      for (const row of cleanupRows) {
+        byThread.set(row.thread_id, yield* decodeEffectRequest(row.payload_json));
+      }
+      assert.deepEqual(byThread.get(boundThreadId), {
+        type: "terminal.cleanup",
+        externalMcpGeneration: extBinding.generation,
+        externalMcpInstanceId: mcpInstanceId,
+        mcpCredentialId: "cred-cascade-bound",
+        mcpInstanceId,
+      });
+      assert.deepEqual(byThread.get(unboundThreadId), {
+        type: "terminal.cleanup",
+        externalMcpGeneration: null,
+        externalMcpInstanceId: mcpInstanceId,
+        mcpCredentialId: "cred-cascade-unbound",
+        mcpInstanceId,
+      });
+    }).pipe(Effect.provide(layerDatabase), Effect.provide(McpProviderSessions.layer)),
 );

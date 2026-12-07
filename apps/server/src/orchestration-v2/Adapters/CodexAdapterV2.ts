@@ -1698,7 +1698,45 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
     .map(([name]) => name);
 }
 
-function codexThreadRuntimeParams(input: {
+const CODEX_RESERVED_EXTERNAL_MCP_NAMES = new Set([
+  "t3-code",
+  "t3_code",
+  "t3-code-direct",
+  "t3_code_direct",
+  CODEX_T3_DIRECT_MCP_SERVER.toLowerCase(),
+]);
+
+function codexExternalMcpConfigEntries(
+  externalServers: ReadonlyArray<McpProviderSession.ExternalMcpServerConfig> | undefined,
+): Readonly<Record<string, Schema.Json>> {
+  if (externalServers === undefined || externalServers.length === 0) {
+    return {};
+  }
+  const entries: Record<string, Schema.Json> = {};
+  for (const server of externalServers) {
+    if (
+      server.name.includes(".") ||
+      CODEX_RESERVED_EXTERNAL_MCP_NAMES.has(server.name.toLowerCase())
+    ) {
+      continue;
+    }
+    if (server.type === "http") {
+      entries[`mcp_servers.${server.name}`] = {
+        url: server.url,
+        ...(server.headers === undefined ? {} : { http_headers: { ...server.headers } }),
+      };
+    } else {
+      entries[`mcp_servers.${server.name}`] = {
+        command: server.command,
+        ...(server.args === undefined ? {} : { args: [...server.args] }),
+        ...(server.env === undefined ? {} : { env: { ...server.env } }),
+      };
+    }
+  }
+  return entries;
+}
+
+export function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
@@ -1736,6 +1774,7 @@ function codexThreadRuntimeParams(input: {
               ]),
             ),
           }),
+      ...codexExternalMcpConfigEntries(mcpSession?.externalMcpServers),
       ...(t3Server === undefined
         ? {}
         : {
@@ -1908,7 +1947,29 @@ export function makeCodexAppServerProtocolLogger(input: {
   };
 }
 
-function redactCodexProtocolValue(value: unknown): unknown {
+const CODEX_T3_RESERVED_LOG_SERVERS = new Set([
+  "t3-code",
+  "t3_code",
+  "t3-code-direct",
+  "t3_code_direct",
+  CODEX_T3_DIRECT_MCP_SERVER.toLowerCase(),
+]);
+
+function summarizeRedactedMcpServer(entry: unknown): Record<string, unknown> {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    return { type: "unknown", redacted: true };
+  }
+  const candidate = entry as Record<string, unknown>;
+  const transport =
+    "url" in candidate || "http_headers" in candidate
+      ? "http"
+      : "command" in candidate
+        ? "stdio"
+        : "unknown";
+  return { type: transport, redacted: true };
+}
+
+export function redactCodexProtocolValue(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(redactCodexProtocolValue);
   }
@@ -1940,10 +2001,43 @@ function redactCodexProtocolValue(value: unknown): unknown {
     }
   }
   return Object.fromEntries(
-    Object.entries(value).map(([key, nested]) => [
-      key,
-      isSensitiveCodexProtocolKey(key) ? "[REDACTED]" : redactCodexProtocolValue(nested),
-    ]),
+    Object.entries(value).map(([key, nested]) => {
+      if (key.startsWith("mcp_servers.")) {
+        const serverName = key.slice("mcp_servers.".length).split(".")[0] ?? "";
+        if (!CODEX_T3_RESERVED_LOG_SERVERS.has(serverName.toLowerCase())) {
+          return [key, summarizeRedactedMcpServer(nested)];
+        }
+      }
+      if (
+        key === "mcp_servers" &&
+        nested !== null &&
+        typeof nested === "object" &&
+        !Array.isArray(nested)
+      ) {
+        const entries = Object.entries(nested);
+        const summarized: Record<string, unknown> = { _count: entries.length };
+        for (const [serverName, serverVal] of entries) {
+          summarized[serverName] = CODEX_T3_RESERVED_LOG_SERVERS.has(serverName.toLowerCase())
+            ? redactCodexProtocolValue(serverVal)
+            : summarizeRedactedMcpServer(serverVal);
+        }
+        return [key, summarized];
+      }
+      const normalizedKey = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
+      if (normalizedKey === "httpheaders" || normalizedKey === "headers") {
+        if (nested !== null && typeof nested === "object" && !Array.isArray(nested)) {
+          return [
+            key,
+            Object.fromEntries(Object.keys(nested).map((headerKey) => [headerKey, "[REDACTED]"])),
+          ];
+        }
+        return [key, nested === undefined ? undefined : "[REDACTED]"];
+      }
+      return [
+        key,
+        isSensitiveCodexProtocolKey(key) ? "[REDACTED]" : redactCodexProtocolValue(nested),
+      ];
+    }),
   );
 }
 
@@ -1954,7 +2048,11 @@ function isSensitiveCodexProtocolKey(key: string): boolean {
     normalized.endsWith("apikey") ||
     normalized.endsWith("token") ||
     normalized.endsWith("password") ||
-    normalized.endsWith("secret")
+    normalized.endsWith("secret") ||
+    normalized === "cookie" ||
+    normalized === "setcookie" ||
+    normalized === "credential" ||
+    normalized === "credentials"
   );
 }
 

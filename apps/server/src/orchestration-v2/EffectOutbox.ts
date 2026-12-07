@@ -45,6 +45,11 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerSessionId: ProviderSessionId,
     detail: Schema.optional(Schema.String),
     revokeMcpCredential: Schema.optional(Schema.Boolean),
+    expectedMcpCredentialId: Schema.optional(Schema.String),
+    expectedMcpInstanceId: Schema.optional(Schema.String),
+    clearExternalMcp: Schema.optional(Schema.Boolean),
+    expectedExternalMcpGeneration: Schema.optional(Schema.Number),
+    expectedExternalMcpInstanceId: Schema.optional(Schema.String),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-session.apply-model-selection"),
@@ -118,6 +123,16 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("terminal.cleanup"),
+    externalMcpGeneration: Schema.optional(Schema.NullOr(Schema.Number)),
+    externalMcpInstanceId: Schema.optional(Schema.String),
+    mcpCredentialId: Schema.optional(Schema.String),
+    mcpInstanceId: Schema.optional(Schema.String),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("external-mcp.cleanup"),
+    externalMcpGeneration: Schema.Number,
+    externalMcpInstanceId: Schema.optional(Schema.String),
+    onlyIfNoActiveRuns: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("preview.cleanup"),
@@ -151,6 +166,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
   "checkpoint.capture",
   "scheduled-tasks.cleanup",
   "terminal.cleanup",
+  "external-mcp.cleanup",
   "preview.cleanup",
   "attachment.cleanup",
   "thread-content.purge",

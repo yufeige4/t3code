@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import { mcpToolSession, runAcpMcpCliFastPath, runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
@@ -516,5 +517,427 @@ describe("AcpMcpStdioBridge", () => {
       yield* Fiber.interrupt(fiber);
       expect(signal?.aborted).toBe(true);
     }),
+  );
+
+  it.effect("forwards extraHeaders and deduplicates case-insensitive authorization headers", () =>
+    Effect.gen(function* () {
+      const requests: Array<{ readonly headers: Headers }> = [];
+      const input = new NodeStream.PassThrough();
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer primary-auth",
+        extraHeaders: {
+          authorization: "Bearer stale-lower",
+          "X-Studio-Trace": "trace-123",
+        },
+        input,
+        output: { write: () => undefined },
+        fetchImplementation: async (_url, init) => {
+          const req = new Request("http://127.0.0.1:1/mcp", init);
+          requests.push({ headers: req.headers });
+          const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number };
+          return Response.json({ jsonrpc: "2.0", id: body.id ?? null, result: {} });
+        },
+      }).pipe(Effect.forkChild);
+
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+      input.end();
+      yield* Fiber.join(fiber);
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.headers.get("authorization")).toBe("Bearer primary-auth");
+      expect(requests[0]?.headers.get("x-studio-trace")).toBe("trace-123");
+    }),
+  );
+
+  it("supports acp-mcp-bridge with T3_ACP_MCP_HEADERS and optional T3_ACP_MCP_AUTHORIZATION", async () => {
+    const originalEnvironment = process.env;
+    const originalExitCode = process.exitCode;
+    using _restore = {
+      [Symbol.dispose]: () => {
+        process.env = originalEnvironment;
+        process.exitCode = originalExitCode;
+      },
+    };
+    process.env = {
+      ...originalEnvironment,
+      T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:9/mcp",
+      T3_ACP_MCP_HEADERS: JSON.stringify({ "X-Custom-Header": "custom-secret" }),
+    };
+    delete process.env.T3_ACP_MCP_AUTHORIZATION;
+
+    const seenHeaders: Array<Headers> = [];
+    using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const req = new Request("http://127.0.0.1:9/mcp", init);
+      seenHeaders.push(req.headers);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number };
+      return Response.json({ jsonrpc: "2.0", id: body.id ?? null, result: {} });
+    });
+    using _stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    using _stdin = vi
+      .spyOn(process, "stdin", "get")
+      .mockReturnValue(
+        NodeStream.Readable.from([
+          `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`,
+        ]) as never,
+      );
+
+    await runAcpMcpCliFastPath("acp-mcp-bridge", []);
+    expect(seenHeaders).toHaveLength(1);
+    expect(seenHeaders[0]?.get("x-custom-header")).toBe("custom-secret");
+    expect(seenHeaders[0]?.get("authorization")).toBeNull();
+
+    // Malformed T3_ACP_MCP_HEADERS fails cleanly without printing raw header values.
+    const stderrChunks: Array<string> = [];
+    using _stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    });
+    process.env = {
+      ...originalEnvironment,
+      T3_ACP_MCP_ENDPOINT: "http://127.0.0.1:9/mcp",
+      T3_ACP_MCP_HEADERS:
+        '{"X-Secret":"top-secret-leaked"}'[0] === "{" ? "{bad-top-secret-leaked" : "",
+    };
+    await runAcpMcpCliFastPath("acp-mcp-bridge", []);
+    expect(process.exitCode).toBe(2);
+    expect(stderrChunks.join("")).not.toContain("top-secret-leaked");
+  });
+
+  it.effect("disables HTTP redirects on bridge fetch requests", () =>
+    Effect.gen(function* () {
+      const seenRedirects: Array<RequestInit["redirect"]> = [];
+      const input = new NodeStream.PassThrough();
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer redirect-check",
+        input,
+        output: { write: () => undefined },
+        fetchImplementation: async (_url, init) => {
+          seenRedirects.push(init?.redirect);
+          return Response.json({ jsonrpc: "2.0", id: 1, result: {} });
+        },
+      }).pipe(Effect.forkChild);
+
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+      input.end();
+      yield* Fiber.join(fiber);
+      expect(seenRedirects).toEqual(["error"]);
+    }),
+  );
+
+  it.effect("aborts a hung SSE stream within shutdownTimeoutMs after stdin closes", () =>
+    Effect.gen(function* () {
+      let resolveAborted!: () => void;
+      const aborted = new Promise<void>((resolve) => {
+        resolveAborted = resolve;
+      });
+      let resolveSseStarted!: () => void;
+      const sseStarted = new Promise<void>((resolve) => {
+        resolveSseStarted = resolve;
+      });
+      const input = new NodeStream.PassThrough();
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer sse-timeout",
+        shutdownTimeoutMs: 40,
+        input,
+        output: { write: () => undefined },
+        fetchImplementation: async (_url, init) => {
+          init?.signal?.addEventListener("abort", () => {
+            resolveAborted();
+          });
+          const body = new ReadableStream<Uint8Array>({
+            start() {
+              resolveSseStarted();
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        },
+      }).pipe(Effect.forkChild);
+
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+      yield* Effect.promise(() => sseStarted);
+      const ended = Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            if (input.readableEnded) {
+              resolve();
+            } else {
+              input.once("end", () => resolve());
+            }
+          }),
+      );
+      input.end();
+      yield* ended;
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      yield* TestClock.adjust("50 millis");
+      yield* Fiber.join(fiber);
+      yield* Effect.promise(() => aborted);
+    }),
+  );
+
+  it.effect("bounds concurrent forwarded bridge requests with maxConcurrentForwards", () =>
+    Effect.gen(function* () {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let resolveTwoInFlight!: () => void;
+      const twoInFlight = new Promise<void>((resolve) => {
+        resolveTwoInFlight = resolve;
+      });
+      let resolveRelease!: () => void;
+      const release = new Promise<void>((resolve) => {
+        resolveRelease = resolve;
+      });
+      const input = new NodeStream.PassThrough();
+
+      const fiber = yield* runAcpMcpStdioBridge({
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorization: "Bearer concurrency-cap",
+        maxConcurrentForwards: 2,
+        shutdownTimeoutMs: 1_000,
+        input,
+        output: { write: () => undefined },
+        fetchImplementation: async (_url, init) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          if (inFlight === 2) {
+            resolveTwoInFlight();
+          }
+          await release;
+          inFlight -= 1;
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as { id?: number };
+          return Response.json({ jsonrpc: "2.0", id: parsed.id ?? null, result: {} });
+        },
+      }).pipe(Effect.forkChild);
+
+      for (const id of [1, 2, 3, 4]) {
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/list" })}\n`);
+      }
+      yield* Effect.promise(() => twoInFlight);
+      // Give the bridge event loop a chance to dispatch #3/#4 if it were unbounded.
+      yield* Effect.yieldNow;
+      expect(maxInFlight).toBe(2);
+
+      resolveRelease();
+      input.end();
+      yield* Fiber.join(fiber);
+      expect(maxInFlight).toBe(2);
+    }),
+  );
+
+  it.effect(
+    "delivers client JSON-RPC responses on a dedicated lane when outbound request permits are full",
+    () =>
+      Effect.gen(function* () {
+        let resolveSseOpened!: () => void;
+        const sseOpened = new Promise<void>((resolve) => {
+          resolveSseOpened = resolve;
+        });
+        let resolveClientReplyReceived!: () => void;
+        const clientReplyReceived = new Promise<void>((resolve) => {
+          resolveClientReplyReceived = resolve;
+        });
+        let streamController!: ReadableStreamDefaultController<Uint8Array>;
+        const encoder = new TextEncoder();
+        const outputs: Array<unknown> = [];
+        const input = new NodeStream.PassThrough();
+
+        const fiber = yield* runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer response-lane",
+          maxConcurrentForwards: 1,
+          shutdownTimeoutMs: 1_000,
+          input,
+          output: {
+            write: (chunk) => {
+              for (const line of chunk.split("\n")) {
+                if (line.trim()) outputs.push(JSON.parse(line));
+              }
+            },
+          },
+          fetchImplementation: async (_url, init) => {
+            const payload = JSON.parse(String(init?.body ?? "{}")) as {
+              id?: unknown;
+              method?: string;
+              result?: unknown;
+            };
+            if (payload.method === "tools/call") {
+              const body = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  streamController = controller;
+                  controller.enqueue(
+                    encoder.encode(
+                      `data: ${JSON.stringify({ jsonrpc: "2.0", id: "srv-req-1", method: "elicitation/create", params: {} })}\n\n`,
+                    ),
+                  );
+                  resolveSseOpened();
+                },
+              });
+              return new Response(body, {
+                status: 200,
+                headers: { "content-type": "text/event-stream" },
+              });
+            }
+            if (payload.id === "srv-req-1" && "result" in payload) {
+              streamController.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({ jsonrpc: "2.0", id: 10, result: { content: [{ type: "text", text: "ok" }] } })}\n\n`,
+                ),
+              );
+              streamController.close();
+              resolveClientReplyReceived();
+              return new Response(null, { status: 202 });
+            }
+            return Response.json({ jsonrpc: "2.0", id: payload.id ?? null, result: {} });
+          },
+        }).pipe(Effect.forkChild);
+
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "x" } })}\n`,
+        );
+        yield* Effect.promise(() => sseOpened);
+        // Outbound request semaphore (1/1) is now saturated by SSE; response must bypass it while stdin remains open.
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: "srv-req-1", result: { action: "accept" } })}\n`,
+        );
+        yield* Effect.promise(() => clientReplyReceived);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(outputs).toEqual([
+          { jsonrpc: "2.0", id: "srv-req-1", method: "elicitation/create", params: {} },
+          { jsonrpc: "2.0", id: 10, result: { content: [{ type: "text", text: "ok" }] } },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "rejects excess queued requests cleanly before forking unbounded fibers when queue is saturated",
+    () =>
+      Effect.gen(function* () {
+        let resolveFirstStarted!: () => void;
+        const firstStarted = new Promise<void>((resolve) => {
+          resolveFirstStarted = resolve;
+        });
+        let resolveRelease!: () => void;
+        const release = new Promise<void>((resolve) => {
+          resolveRelease = resolve;
+        });
+        const outputs: Array<{ id?: unknown; error?: { code?: number }; result?: unknown }> = [];
+        const input = new NodeStream.PassThrough();
+
+        const fiber = yield* runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer queue-cap",
+          maxConcurrentForwards: 1,
+          maxPendingForwards: 1,
+          shutdownTimeoutMs: 1_000,
+          input,
+          output: {
+            write: (chunk) => {
+              for (const line of chunk.split("\n")) {
+                if (line.trim()) outputs.push(JSON.parse(line));
+              }
+            },
+          },
+          fetchImplementation: async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { id?: number };
+            if (parsed.id === 1) resolveFirstStarted();
+            await release;
+            return Response.json({ jsonrpc: "2.0", id: parsed.id ?? null, result: { ok: true } });
+          },
+        }).pipe(Effect.forkChild);
+
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+        yield* Effect.promise(() => firstStarted);
+        // With maxConcurrentForwards=1 and maxPendingForwards=1 (cap=2), #2 queues and #3/#4 immediately saturate.
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" })}\n`);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        expect(outputs.filter((msg) => msg.error?.code === -32000).map((msg) => msg.id)).toEqual([
+          3, 4,
+        ]);
+
+        resolveRelease();
+        input.end();
+        yield* Fiber.join(fiber);
+        expect(outputs.filter((msg) => msg.result !== undefined).map((msg) => msg.id)).toEqual([
+          1, 2,
+        ]);
+      }),
+  );
+
+  it.effect(
+    "enforces maxQueuedRequests on initialize handshake requests so excess handshakes return -32000",
+    () =>
+      Effect.gen(function* () {
+        let resolveFirstStarted!: () => void;
+        const firstStarted = new Promise<void>((resolve) => {
+          resolveFirstStarted = resolve;
+        });
+        let resolveRelease!: () => void;
+        const release = new Promise<void>((resolve) => {
+          resolveRelease = resolve;
+        });
+        const forwardedIds: Array<unknown> = [];
+        const outputs: Array<{ id?: unknown; error?: { code?: number }; result?: unknown }> = [];
+        const input = new NodeStream.PassThrough();
+
+        const fiber = yield* runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer handshake-queue-cap",
+          maxConcurrentForwards: 1,
+          maxPendingForwards: 1,
+          shutdownTimeoutMs: 1_000,
+          input,
+          output: {
+            write: (chunk) => {
+              for (const line of chunk.split("\n")) {
+                if (line.trim()) outputs.push(JSON.parse(line));
+              }
+            },
+          },
+          fetchImplementation: async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body ?? "{}")) as { id?: number };
+            forwardedIds.push(parsed.id);
+            if (parsed.id === 1) resolveFirstStarted();
+            await release;
+            return Response.json({
+              jsonrpc: "2.0",
+              id: parsed.id ?? null,
+              result: { protocolVersion: "2025-06-18" },
+            });
+          },
+        }).pipe(Effect.forkChild);
+
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+        yield* Effect.promise(() => firstStarted);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "initialize" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "initialize" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize" })}\n`);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        expect(outputs.filter((msg) => msg.error?.code === -32000).map((msg) => msg.id)).toEqual([
+          3, 4, 5,
+        ]);
+
+        resolveRelease();
+        input.end();
+        yield* Fiber.join(fiber);
+        expect(forwardedIds).toEqual([1, 2]);
+        expect(outputs.filter((msg) => msg.result !== undefined).map((msg) => msg.id)).toEqual([
+          1, 2,
+        ]);
+      }),
   );
 });

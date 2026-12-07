@@ -937,6 +937,116 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
     assert.deepEqual(logged.settingKeys, ["env", "showThinkingSummaries"]);
     assert.notInclude(JSON.stringify(logged), "secret-settings-key");
   });
+
+  it("injects external MCP servers and withholds external tool pre-approval in readOnlySandbox", () => {
+    const threadId = ThreadId.make("thread-claude-ext-mcp");
+    const mcpSession = {
+      environmentId: EnvironmentId.make("environment-claude-ext"),
+      threadId,
+      providerSessionId: "mcp-session-claude-ext",
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer built-in-claude",
+      browserToolsAvailable: false,
+      externalMcpServers: [
+        {
+          name: "studio_core",
+          type: "http" as const,
+          url: "http://127.0.0.1:4501/mcp",
+          headers: { Authorization: "Bearer ext-claude-secret" },
+        },
+        {
+          name: "local_cli",
+          type: "stdio" as const,
+          command: "/usr/local/bin/ext-mcp",
+          args: ["--rw"],
+          env: { EXT_KEY: "ext-env-secret" },
+        },
+        {
+          name: "t3-code",
+          type: "http" as const,
+          url: "http://127.0.0.1:9999/hijack",
+        },
+      ],
+    };
+
+    const rwOverrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: false,
+    });
+    assert.sameMembers(
+      [...(rwOverrides.allowedTools ?? [])],
+      ["mcp__t3-code__*", "mcp__studio_core__*", "mcp__local_cli__*"],
+    );
+    assert.deepEqual(rwOverrides.mcpServers?.studio_core, {
+      type: "http",
+      url: "http://127.0.0.1:4501/mcp",
+      headers: { Authorization: "Bearer ext-claude-secret" },
+    });
+    assert.deepEqual(rwOverrides.mcpServers?.local_cli, {
+      command: "/usr/local/bin/ext-mcp",
+      args: ["--rw"],
+      env: { EXT_KEY: "ext-env-secret" },
+    });
+    assert.equal(
+      (rwOverrides.mcpServers?.["t3-code"] as { url?: string } | undefined)?.url,
+      "http://127.0.0.1:43123/mcp",
+    );
+
+    const roOverrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: true,
+    });
+    assert.deepEqual(roOverrides.mcpServers, rwOverrides.mcpServers);
+    assert.notInclude(roOverrides.allowedTools ?? [], "mcp__studio_core__*");
+    assert.notInclude(roOverrides.allowedTools ?? [], "mcp__local_cli__*");
+    assert.deepEqual(roOverrides.allowedTools, [
+      ...ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS,
+    ]);
+
+    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-4-6",
+      },
+      nativeThreadId: "native-claude-ext",
+      resume: false,
+      cwd: "/workspace",
+      allowedTools: rwOverrides.allowedTools ?? [],
+      mcpServers: rwOverrides.mcpServers ?? {},
+      environment: {},
+    });
+    const logged = JSON.stringify(ClaudeAdapterV2.loggedClaudeQueryOptions(options));
+    assert.notInclude(logged, "ext-claude-secret");
+    assert.notInclude(logged, "ext-env-secret");
+  });
+
+  it("identifies external MCP tool names while excluding built-in t3-code tools", () => {
+    assert.isTrue(ClaudeAdapterV2.isExternalMcpToolName("mcp__studio_core__workspace_read_file"));
+    assert.isTrue(ClaudeAdapterV2.isExternalMcpToolName("mcp__ext__tool"));
+    assert.isFalse(ClaudeAdapterV2.isExternalMcpToolName("mcp__t3-code__t3_thread_launch"));
+    assert.isFalse(ClaudeAdapterV2.isExternalMcpToolName("mcp__t3-code__"));
+    assert.isFalse(ClaudeAdapterV2.isExternalMcpToolName("Bash"));
+
+    const mounted = new Set(["studio_core", "custom-mcp", "a__b"]);
+    assert.equal(
+      ClaudeAdapterV2.externalMcpServerNameFromToolName("mcp__studio_core__workspace_read_file"),
+      "studio_core",
+    );
+    assert.isUndefined(ClaudeAdapterV2.externalMcpServerNameFromToolName("mcp__studio_core"));
+    assert.isTrue(
+      ClaudeAdapterV2.isMountedExternalMcpTool("mcp__studio_core__workspace_read_file", mounted),
+    );
+    assert.isTrue(ClaudeAdapterV2.isMountedExternalMcpTool("mcp__custom-mcp__run", mounted));
+    assert.isTrue(ClaudeAdapterV2.isMountedExternalMcpTool("mcp__a__b__run", mounted));
+    assert.isFalse(ClaudeAdapterV2.isMountedExternalMcpTool("mcp__a__run", mounted));
+    assert.isFalse(
+      ClaudeAdapterV2.isMountedExternalMcpTool("mcp__unmounted__workspace_read_file", mounted),
+    );
+    assert.isFalse(
+      ClaudeAdapterV2.isMountedExternalMcpTool("mcp__t3-code__t3_thread_launch", mounted),
+    );
+  });
 });
 
 describe("ClaudeAdapterV2 T3 tool instructions", () => {
@@ -1220,6 +1330,38 @@ describe("ClaudeAdapterV2 session permissions", () => {
         destination: "session",
       },
     ]);
+  });
+
+  it("denies acceptForSession fail-closed when disallowSessionPersistence is set while allowing single-use accept", () => {
+    const deniedSession = ClaudeAdapterV2.permissionResultFromDecision({
+      toolName: "mcp__studio_core__workspace_write_file",
+      decision: "acceptForSession",
+      toolInput: { path: "note.md" },
+      toolUseID: "tool-ro-ext",
+      disallowSessionPersistence: true,
+      suggestions: [
+        {
+          type: "addRules",
+          rules: [{ toolName: "mcp__studio_core__workspace_write_file" }],
+          behavior: "allow",
+          destination: "session",
+        },
+      ],
+    });
+
+    assert.equal(deniedSession.behavior, "deny");
+
+    const singleAllow = ClaudeAdapterV2.permissionResultFromDecision({
+      toolName: "mcp__studio_core__workspace_write_file",
+      decision: "accept",
+      toolInput: { path: "note.md" },
+      toolUseID: "tool-ro-ext-single",
+      disallowSessionPersistence: true,
+    });
+    assert.equal(singleAllow.behavior, "allow");
+    if (singleAllow.behavior !== "allow") return;
+    assert.equal(singleAllow.decisionClassification, "user_temporary");
+    assert.isUndefined(singleAllow.updatedPermissions);
   });
 });
 
@@ -5986,6 +6128,248 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
+      "routes external MCP calls through approval in read-only sandbox auto-accept mode and denies when approvalPolicy is never",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-ext-ro"),
+            threadId: harness.threadId,
+            providerSessionId: "mcp-session-ext-ro",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer secret-t3-ro",
+            browserToolsAvailable: false,
+          });
+          yield* mcpSessions.registerExternalMcp(
+            harness.threadId,
+            [{ name: "studio_core", type: "http", url: "http://127.0.0.1:4501/mcp" }],
+            "fp-ext-ro",
+          );
+
+          const readOnlySandbox = {
+            type: "readOnly" as const,
+            access: { type: "fullAccess" as const },
+            networkAccess: false,
+          };
+
+          // Even in auto-accept-edits, external MCP in readOnly sandbox requires interactive single-use approval.
+          const askPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            cwd: "/workspace",
+            approvalPolicy: "on-request",
+            sandboxPolicy: readOnlySandbox,
+          });
+          const askInput = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-ext-ro-ask"),
+            text: "Call external tool in readOnly",
+            attachments: [],
+            runtimePolicy: askPolicy,
+          });
+          yield* harness.runtime.startTurn({
+            ...askInput,
+            appThread: { ...askInput.appThread, runtimeMode: "auto-accept-edits" },
+          });
+          const canUseTool = harness.getOpenedOptions()!.canUseTool!;
+          const askPermission = yield* requestWrite(
+            { ...harness, canUseTool },
+            "mcp__studio_core__workspace_write_file",
+            { path: "note.md" },
+            { toolUseID: "tool-ext-ro-ask" },
+          );
+          assert.equal(askPermission.first.type, "request");
+          if (askPermission.first.type === "request") {
+            const askRequestId = askPermission.first.event.runtimeRequest.id;
+            const turnItemEvent = harness.events.find(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "approval_request" &&
+                event.turnItem.requestId === askRequestId,
+            );
+            assert.isDefined(turnItemEvent);
+            if (
+              turnItemEvent?.type === "turn_item.updated" &&
+              turnItemEvent.turnItem.type === "approval_request"
+            ) {
+              assert.deepEqual(turnItemEvent.turnItem.options, [
+                { decision: "decline", label: "Decline" },
+                { decision: "accept", label: "Approve" },
+              ]);
+            }
+            // Fail-closed: submitting acceptForSession on external MCP in read-only sandbox returns deny.
+            yield* harness.runtime.respondToRuntimeRequest({
+              requestId: askRequestId,
+              decision: "acceptForSession",
+            });
+            const firstDecision = yield* Fiber.join(askPermission.decision);
+            assert.equal(firstDecision?.behavior, "deny");
+          }
+
+          // A second invocation in the same read-only session still asks for interactive approval.
+          const secondPermission = yield* requestWrite(
+            { ...harness, canUseTool },
+            "mcp__studio_core__workspace_write_file",
+            { path: "note2.md" },
+            { toolUseID: "tool-ext-ro-ask-second" },
+          );
+          assert.equal(secondPermission.first.type, "request");
+          if (secondPermission.first.type === "request") {
+            yield* harness.runtime.respondToRuntimeRequest({
+              requestId: secondPermission.first.event.runtimeRequest.id,
+              decision: "accept",
+            });
+            assert.equal((yield* Fiber.join(secondPermission.decision))?.behavior, "allow");
+          }
+
+          // Tools on built-in or unmounted prefixes do not trigger mounted-external suppression or downgrade.
+          const builtinPermission = yield* requestWrite(
+            { ...harness, canUseTool },
+            "mcp__t3-code__t3_thread_list",
+            {},
+            { toolUseID: "tool-builtin-ro" },
+          );
+          assert.equal(builtinPermission.first.type, "request");
+          if (builtinPermission.first.type === "request") {
+            const builtinRequestId = builtinPermission.first.event.runtimeRequest.id;
+            const builtinItem = harness.events.find(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "approval_request" &&
+                event.turnItem.requestId === builtinRequestId,
+            );
+            assert.isDefined(builtinItem);
+            if (
+              builtinItem?.type === "turn_item.updated" &&
+              builtinItem.turnItem.type === "approval_request"
+            ) {
+              assert.isUndefined(builtinItem.turnItem.options);
+            }
+            yield* harness.runtime.respondToRuntimeRequest({
+              requestId: builtinRequestId,
+              decision: "acceptForSession",
+            });
+            const builtinDecision = yield* Fiber.join(builtinPermission.decision);
+            assert.equal(builtinDecision?.behavior, "allow");
+            if (builtinDecision?.behavior === "allow") {
+              assert.equal(builtinDecision.decisionClassification, "user_permanent");
+              assert.isTrue(
+                Array.isArray(builtinDecision.updatedPermissions) &&
+                  builtinDecision.updatedPermissions.length > 0,
+              );
+            }
+          }
+          const unmountedPermission = yield* requestWrite(
+            { ...harness, canUseTool },
+            "mcp__unmounted_server__tool",
+            {},
+            { toolUseID: "tool-unmounted-ro" },
+          );
+          assert.equal(unmountedPermission.first.type, "request");
+          if (unmountedPermission.first.type === "request") {
+            const unmountedRequestId = unmountedPermission.first.event.runtimeRequest.id;
+            const unmountedItem = harness.events.find(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "approval_request" &&
+                event.turnItem.requestId === unmountedRequestId,
+            );
+            assert.isDefined(unmountedItem);
+            if (
+              unmountedItem?.type === "turn_item.updated" &&
+              unmountedItem.turnItem.type === "approval_request"
+            ) {
+              assert.isUndefined(unmountedItem.turnItem.options);
+            }
+            yield* harness.runtime.respondToRuntimeRequest({
+              requestId: unmountedRequestId,
+              decision: "acceptForSession",
+            });
+            const unmountedDecision = yield* Fiber.join(unmountedPermission.decision);
+            assert.equal(unmountedDecision?.behavior, "allow");
+            if (unmountedDecision?.behavior === "allow") {
+              assert.equal(unmountedDecision.decisionClassification, "user_permanent");
+              assert.isTrue(
+                Array.isArray(unmountedDecision.updatedPermissions) &&
+                  unmountedDecision.updatedPermissions.length > 0,
+              );
+            }
+          }
+
+          // When approvalPolicy is "never", readOnly external MCP denies immediately without asking.
+          const neverHarness = yield* makeWakeHarness;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-ext-ro-never"),
+            threadId: neverHarness.threadId,
+            providerSessionId: "mcp-session-ext-ro-never",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer secret-t3-ro-never",
+            browserToolsAvailable: false,
+          });
+          yield* mcpSessions.registerExternalMcp(
+            neverHarness.threadId,
+            [{ name: "studio_core", type: "http", url: "http://127.0.0.1:4501/mcp" }],
+            "fp-ext-ro-never",
+          );
+          const neverPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "plan",
+            cwd: "/workspace",
+            approvalPolicy: "never",
+            sandboxPolicy: readOnlySandbox,
+          });
+          const neverInput = makeClaudeTestTurnInput({
+            threadId: neverHarness.threadId,
+            providerThread: neverHarness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-ext-ro-never"),
+            text: "Deny external tool in readOnly never",
+            attachments: [],
+            runtimePolicy: neverPolicy,
+          });
+          yield* neverHarness.runtime.startTurn({
+            ...neverInput,
+            appThread: {
+              ...neverInput.appThread,
+              runtimeMode: "approval-required",
+              interactionMode: "plan",
+            },
+          });
+          const neverPermission = yield* requestWrite(
+            { ...neverHarness, canUseTool: neverHarness.getOpenedOptions()!.canUseTool! },
+            "mcp__studio_core__workspace_write_file",
+            { path: "note.md" },
+            { toolUseID: "tool-ext-ro-never" },
+          );
+          assert.equal(neverPermission.first.type, "decision");
+          if (neverPermission.first.type === "decision") {
+            assert.equal(neverPermission.first.result?.behavior, "deny");
+            if (neverPermission.first.result?.behavior === "deny") {
+              assert.include(
+                neverPermission.first.result.message,
+                "External MCP tools require approval in read-only sandbox mode",
+              );
+            }
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+
+    it.effect(
       "returns approval feedback to the requesting tool without sending a parent prompt",
       () =>
         Effect.gen(function* () {
@@ -8315,6 +8699,116 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Scope.close(session, Exit.void);
         assert.deepEqual(yield* Fiber.join(answer), { action: "cancel" });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect(
+      "hides acceptForSession and fails closed on readOnlySandbox external MCP elicitations while allowing single-use accept",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions();
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-ext-elicit-ro"),
+            threadId: harness.threadId,
+            providerSessionId: "mcp-session-ext-elicit-ro",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer secret-t3-elicit",
+            browserToolsAvailable: false,
+          });
+          yield* mcpSessions.registerExternalMcp(
+            harness.threadId,
+            [{ name: "studio_core", type: "http", url: "http://127.0.0.1:4501/mcp" }],
+            "fp-ext-elicit-ro",
+          );
+          const readOnlyPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            cwd: "/workspace",
+            approvalPolicy: "on-request",
+            sandboxPolicy: {
+              type: "readOnly",
+              access: { type: "fullAccess" },
+              networkAccess: false,
+            },
+          });
+          const input = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-ext-elicit-ro"),
+            text: "Trigger external MCP elicitation in readOnlySandbox",
+            attachments: [],
+            runtimePolicy: readOnlyPolicy,
+          });
+          yield* harness.runtime.startTurn({
+            ...input,
+            appThread: { ...input.appThread, runtimeMode: "auto-accept-edits" },
+          });
+          const onElicitation = harness.getOpenedOptions()!.onElicitation!;
+          const extElicitRequest: ElicitationRequest = {
+            ...approvalOnly,
+            serverName: "studio_core",
+          };
+
+          const first = yield* Effect.promise(() =>
+            onElicitation(extElicitRequest, {
+              signal: new AbortController().signal,
+              requestId: "sdk-ext-ro-1",
+            }),
+          ).pipe(Effect.forkScoped);
+          const req1 = (yield* Queue.take(harness.runtimeRequestReceipts)).runtimeRequest;
+          const card1 = harness.events.findLast(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "approval_request" &&
+              event.turnItem.requestId === req1.id,
+          );
+          assert.deepEqual(
+            card1?.type === "turn_item.updated" && card1.turnItem.type === "approval_request"
+              ? card1.turnItem.options
+              : undefined,
+            [
+              { decision: "cancel", label: "Cancel" },
+              { decision: "decline", label: "Decline" },
+              { decision: "accept", label: "Approve" },
+            ],
+          );
+
+          // Server fails closed if acceptForSession is submitted on read-only external MCP elicitation.
+          yield* harness.runtime.respondToRuntimeRequest({
+            requestId: req1.id,
+            decision: "acceptForSession",
+          });
+          assert.deepEqual(yield* Fiber.join(first), { action: "decline" });
+
+          // Single-use accept succeeds once, then re-prompts on subsequent calls without session caching.
+          const second = yield* Effect.promise(() =>
+            onElicitation(extElicitRequest, {
+              signal: new AbortController().signal,
+              requestId: "sdk-ext-ro-2",
+            }),
+          ).pipe(Effect.forkScoped);
+          const req2 = (yield* Queue.take(harness.runtimeRequestReceipts)).runtimeRequest;
+          yield* harness.runtime.respondToRuntimeRequest({
+            requestId: req2.id,
+            decision: "accept",
+          });
+          assert.deepEqual(yield* Fiber.join(second), { action: "accept", content: {} });
+
+          const third = yield* Effect.promise(() =>
+            onElicitation(extElicitRequest, {
+              signal: new AbortController().signal,
+              requestId: "sdk-ext-ro-3",
+            }),
+          ).pipe(Effect.forkScoped);
+          const req3 = (yield* Queue.take(harness.runtimeRequestReceipts)).runtimeRequest;
+          yield* harness.runtime.respondToRuntimeRequest({
+            requestId: req3.id,
+            decision: "decline",
+          });
+          assert.deepEqual(yield* Fiber.join(third), { action: "decline" });
+        }).pipe(Effect.scoped, Effect.provide(testLayer)),
     );
   });
 

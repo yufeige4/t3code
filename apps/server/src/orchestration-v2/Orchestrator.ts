@@ -174,6 +174,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   DispatchModeLimit,
@@ -1663,6 +1664,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
+  const layerMcpSessionsOpt = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+  const readMcpSessionsOpt = Effect.gen(function* () {
+    if (Option.isSome(layerMcpSessionsOpt)) {
+      return layerMcpSessionsOpt;
+    }
+    return yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+  });
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
       Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
@@ -4885,7 +4893,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (session) =>
         detachSessionIds.has(session.id) &&
         session.status !== "stopped" &&
-        session.status !== "error",
+        (command.type === "thread.archive" || session.status !== "error"),
     );
     if (
       command.type !== "thread.archive" &&
@@ -5857,6 +5865,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* closePendingLinkRequests({ command, events, threadId: command.threadId, now });
     }
 
+    const mcpSessionsOptForDetach =
+      command.type === "thread.settle" || command.type === "thread.archive"
+        ? yield* readMcpSessionsOpt
+        : Option.none();
+    const settleBinding =
+      command.type === "thread.settle" && Option.isSome(mcpSessionsOptForDetach)
+        ? yield* mcpSessionsOptForDetach.value.readExternalMcpBinding(command.threadId)
+        : undefined;
+    const archiveMcpSession =
+      command.type === "thread.archive" && Option.isSome(mcpSessionsOptForDetach)
+        ? yield* mcpSessionsOptForDetach.value.read(command.threadId)
+        : undefined;
+    const archiveMcpInstanceId =
+      command.type === "thread.archive" && Option.isSome(mcpSessionsOptForDetach)
+        ? yield* mcpSessionsOptForDetach.value.getInstanceId()
+        : undefined;
+
     if (liveSessions.length > 0) {
       yield* Effect.forEach(
         liveSessions,
@@ -5903,8 +5928,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                         : command.type === "thread.runtime-mode.set"
                           ? "Runtime mode changed."
                           : "Provider or model selection changed.",
-                // Terminal detaches revoke MCP credentials; reattachments need other detach reasons to preserve them.
-                ...(command.type === "thread.archive" ? { revokeMcpCredential: true } : {}),
+                // Terminal detaches revoke MCP credentials; settled threads clear injected external MCPs.
+                ...(command.type === "thread.archive" &&
+                archiveMcpSession !== undefined &&
+                archiveMcpInstanceId !== undefined
+                  ? {
+                      revokeMcpCredential: true,
+                      expectedMcpCredentialId: archiveMcpSession.providerSessionId,
+                      expectedMcpInstanceId: archiveMcpInstanceId,
+                    }
+                  : {}),
+                ...(command.type === "thread.settle" && settleBinding !== undefined
+                  ? {
+                      clearExternalMcp: true,
+                      expectedExternalMcpGeneration: settleBinding.generation,
+                      expectedExternalMcpInstanceId: settleBinding.instanceId,
+                    }
+                  : {}),
               },
             } satisfies PendingOrchestrationEffectV2;
             yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
@@ -5913,14 +5953,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
+    if (command.type === "thread.settle" && settleBinding !== undefined) {
+      yield* Ref.update(effects, (existing) => [
+        ...existing,
+        {
+          id: `effect:${command.commandId}:external-mcp.cleanup`,
+          commandId: command.commandId,
+          threadId: command.threadId,
+          request: {
+            type: "external-mcp.cleanup",
+            externalMcpGeneration: settleBinding.generation,
+            externalMcpInstanceId: settleBinding.instanceId,
+          },
+        } satisfies PendingOrchestrationEffectV2,
+      ]);
+    }
+
     if (command.type === "thread.archive") {
+      const mcpSessionsOpt = mcpSessionsOptForDetach;
+      const archiveBinding = Option.isSome(mcpSessionsOpt)
+        ? yield* mcpSessionsOpt.value.readExternalMcpBinding(command.threadId)
+        : undefined;
+      const externalMcpGeneration = Option.isSome(mcpSessionsOpt)
+        ? (archiveBinding?.generation ?? null)
+        : undefined;
+      const externalMcpInstanceId = archiveBinding?.instanceId ?? archiveMcpInstanceId;
       yield* Ref.update(effects, (existing) => [
         ...existing,
         {
           id: `effect:${command.commandId}:terminal.cleanup`,
           commandId: command.commandId,
           threadId: command.threadId,
-          request: { type: "terminal.cleanup" },
+          request: {
+            type: "terminal.cleanup",
+            ...(externalMcpGeneration === undefined ? {} : { externalMcpGeneration }),
+            ...(externalMcpInstanceId === undefined ? {} : { externalMcpInstanceId }),
+            ...(archiveMcpSession === undefined
+              ? {}
+              : { mcpCredentialId: archiveMcpSession.providerSessionId }),
+            ...(archiveMcpInstanceId === undefined ? {} : { mcpInstanceId: archiveMcpInstanceId }),
+          },
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
@@ -12449,6 +12521,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     // Settling disposes a cancelled wake's whole cohort, so a sibling's late result cannot unsettle it.
     disposes: "wake" | "cohort" = "wake",
+    effects?: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -12500,6 +12573,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: thread,
         });
+      }
+    }
+    if (effects !== undefined) {
+      const mcpSessionsOpt = yield* readMcpSessionsOpt;
+      const binding = Option.isSome(mcpSessionsOpt)
+        ? yield* mcpSessionsOpt.value.readExternalMcpBinding(command.threadId)
+        : undefined;
+      if (binding !== undefined) {
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:${command.commandId}:external-mcp.cleanup:${command.runId}`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "external-mcp.cleanup",
+              externalMcpGeneration: binding.generation,
+              externalMcpInstanceId: binding.instanceId,
+              onlyIfNoActiveRuns: true,
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
       }
     }
   });
@@ -14676,6 +14771,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )
         ? Effect.void
         : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
+    const clearExternalMcpOnStop = Effect.gen(function* () {
+      const mcpSessionsOpt = yield* readMcpSessionsOpt;
+      const binding = Option.isSome(mcpSessionsOpt)
+        ? yield* mcpSessionsOpt.value.readExternalMcpBinding(command.threadId)
+        : undefined;
+      if (binding !== undefined) {
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:${command.commandId}:external-mcp.cleanup`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "external-mcp.cleanup",
+              externalMcpGeneration: binding.generation,
+              externalMcpInstanceId: binding.instanceId,
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+      }
+    });
     const latestRun = projection.runs.findLast((run) => run.status !== "queued");
     const target =
       projection.runs.findLast(
@@ -14716,6 +14832,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
         yield* cancelIdleOrphans({ command, events, projection });
         yield* stopDelegatedTasks;
+        yield* clearExternalMcpOnStop;
         return interrupted.value;
       }
       yield* Effect.logWarning("thread.stop could not interrupt the running turn", {
@@ -14767,6 +14884,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
     yield* cancelIdleOrphans({ command, events, projection });
     yield* stopDelegatedTasks;
+    yield* clearExternalMcpOnStop;
     return undefined;
   });
 
@@ -16102,6 +16220,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: deletion.threadId, cause }),
               ),
             );
+          const mcpSessionsOpt = yield* readMcpSessionsOpt;
+          const deletionBinding = Option.isSome(mcpSessionsOpt)
+            ? yield* mcpSessionsOpt.value.readExternalMcpBinding(deletion.threadId)
+            : undefined;
+          const deletionMcpSession = Option.isSome(mcpSessionsOpt)
+            ? yield* mcpSessionsOpt.value.read(deletion.threadId)
+            : undefined;
+          const deletionMcpInstanceId = Option.isSome(mcpSessionsOpt)
+            ? yield* mcpSessionsOpt.value.getInstanceId()
+            : undefined;
+          const externalMcpGeneration = Option.isSome(mcpSessionsOpt)
+            ? (deletionBinding?.generation ?? null)
+            : undefined;
+          const externalMcpInstanceId = deletionBinding?.instanceId ?? deletionMcpInstanceId;
           return yield* mapDispatchError(command)(
             planThreadDeletion({
               command: deletion,
@@ -16111,6 +16243,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 .pipe(mapDispatchError(command)),
               now,
               idAllocator,
+              ...(externalMcpGeneration === undefined ? {} : { externalMcpGeneration }),
+              ...(externalMcpInstanceId === undefined ? {} : { externalMcpInstanceId }),
+              ...(deletionMcpSession === undefined
+                ? {}
+                : { mcpCredentialId: deletionMcpSession.providerSessionId }),
+              ...(deletionMcpInstanceId === undefined
+                ? {}
+                : { mcpInstanceId: deletionMcpInstanceId }),
             }),
           );
         });
@@ -16407,7 +16547,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchQueuedRunReorder(command, events);
         break;
       case "queued-run.cancel":
-        yield* dispatchQueuedRunCancel(command, events);
+        yield* dispatchQueuedRunCancel(command, events, "wake", effects);
         break;
       case "queued-run.edit":
         yield* dispatchQueuedRunEdit(command, events, effects);

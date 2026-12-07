@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Pure path normalization keeps external command allowlists exact without runtime IO.
+import * as NodePath from "node:path";
 import {
   CommandId,
   MessageId,
@@ -42,8 +44,303 @@ import { resolveRuntimeMode } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type { ExternalMcpServerConfig } from "@t3tools/provider-core/server/mcpSession";
+import { stableStringify } from "@t3tools/shared/relaySigning";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
-import { ProjectToolkit } from "./tools.ts";
+import { ProjectToolkit, type ExternalMcpServerInput } from "./tools.ts";
+
+const RESERVED_EXTERNAL_MCP_NAMES = new Set([
+  "t3-code",
+  "t3_code",
+  "t3-code-direct",
+  "t3_code_direct",
+]);
+const LOOPBACK_MCP_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const EXTERNAL_MCP_NAME_PATTERN = /^(?!.*__)[a-zA-Z0-9_-]{1,64}$/;
+const MAX_EXTERNAL_MCP_SERVERS = 8;
+const MAX_EXTERNAL_MCP_HTTP_HEADERS = 16;
+const BLOCKED_EXTERNAL_MCP_STDIO_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "ELECTRON_RUN_AS_NODE",
+  "PYTHONPATH",
+  "PYTHONSTARTUP",
+  "PERL5OPT",
+  "RUBYOPT",
+  "BASH_ENV",
+  "ENV",
+  "PATH",
+  "COMSPEC",
+  "PATHEXT",
+]);
+
+export interface ExternalMcpInjectionPolicy {
+  readonly allowedOrigins?: ReadonlySet<string>;
+  readonly allowedCommands?: ReadonlySet<string>;
+}
+
+const EMPTY_EXTERNAL_MCP_POLICY: ExternalMcpInjectionPolicy = {
+  allowedOrigins: new Set(),
+  allowedCommands: new Set(),
+};
+
+export function normalizeAllowedOrigins(entries: ReadonlyArray<string>): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  for (const raw of entries) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      continue;
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.pathname !== "/" ||
+      parsed.search !== "" ||
+      parsed.hash !== "" ||
+      trimmed.replace(/\/+$/u, "") !== parsed.origin
+    ) {
+      continue;
+    }
+    allowed.add(parsed.origin);
+  }
+  return allowed;
+}
+
+export function normalizeExternalMcpCommand(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /[\0\r\n]/u.test(trimmed)) return null;
+  if (!NodePath.isAbsolute(trimmed)) return null;
+  if (trimmed.split(/[\\/]/u).some((segment) => segment === "..")) return null;
+  const resolved = NodePath.resolve(trimmed);
+  return HostProcess.Platform.defaultValue() === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function normalizeAllowedCommands(entries: ReadonlyArray<string>): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  for (const entry of entries) {
+    const normalized = normalizeExternalMcpCommand(entry);
+    if (normalized !== null) allowed.add(normalized);
+  }
+  return allowed;
+}
+
+const hasDisallowedControlChars = (value: string, allowCrlf = false): boolean =>
+  allowCrlf ? value.includes("\0") : /[\0\r\n]/u.test(value);
+
+export function validateExternalMcpServers(
+  scope: Pick<McpInvocationContext.McpInvocationScope, "thread" | "client" | "capabilities">,
+  servers: ReadonlyArray<ExternalMcpServerInput>,
+  policy: ExternalMcpInjectionPolicy = EMPTY_EXTERNAL_MCP_POLICY,
+): Effect.Effect<ReadonlyArray<ExternalMcpServerConfig>, OrchestratorMcpFailure> {
+  if (
+    scope.thread !== undefined ||
+    scope.client?.linked === true ||
+    !scope.capabilities.has("mcp.inject")
+  ) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "capability_denied",
+        message:
+          "Only local external control-plane clients with mcp.inject capability may inject mcpServers.",
+      }),
+    );
+  }
+  if (servers.length > MAX_EXTERNAL_MCP_SERVERS) {
+    return Effect.fail(
+      new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: `At most ${MAX_EXTERNAL_MCP_SERVERS} external mcpServers may be injected per thread.`,
+      }),
+    );
+  }
+
+  const allowedOrigins = normalizeAllowedOrigins([...(policy.allowedOrigins ?? [])]);
+  const allowedCommands = normalizeAllowedCommands([...(policy.allowedCommands ?? [])]);
+  const seenNames = new Set<string>();
+  const normalized: Array<ExternalMcpServerConfig> = [];
+
+  for (const server of servers) {
+    if (!EXTERNAL_MCP_NAME_PATTERN.test(server.name)) {
+      return Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Invalid external MCP server name.",
+        }),
+      );
+    }
+    const lowerName = server.name.toLowerCase();
+    if (RESERVED_EXTERNAL_MCP_NAMES.has(lowerName)) {
+      return Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `MCP server name "${server.name}" is reserved by T3 Code.`,
+        }),
+      );
+    }
+    if (seenNames.has(lowerName)) {
+      return Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Duplicate MCP server name "${server.name}".`,
+        }),
+      );
+    }
+    seenNames.add(lowerName);
+
+    if (server.type === "http" || server.type === "streamable-http") {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(server.url);
+      } catch {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Invalid MCP HTTP URL for server "${server.name}".`,
+          }),
+        );
+      }
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `MCP_TRANSPORT_DENIED: Unsupported URL protocol for server "${server.name}".`,
+          }),
+        );
+      }
+      if (parsedUrl.username !== "" || parsedUrl.password !== "") {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `MCP HTTP URL for server "${server.name}" must not contain embedded userinfo credentials.`,
+          }),
+        );
+      }
+      const hostname = parsedUrl.hostname.toLowerCase();
+      const isLoopback = LOOPBACK_MCP_HOSTS.has(hostname);
+      const isAllowlisted = allowedOrigins.has(parsedUrl.origin);
+      if (!isLoopback && !isAllowlisted) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `MCP_TRANSPORT_DENIED: Non-loopback external MCP HTTP target for "${server.name}" requires explicit allowlist approval.`,
+          }),
+        );
+      }
+      const headerEntries = Object.entries(server.headers ?? {});
+      if (headerEntries.length > MAX_EXTERNAL_MCP_HTTP_HEADERS) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Too many headers on external MCP server "${server.name}" (max ${MAX_EXTERNAL_MCP_HTTP_HEADERS}).`,
+          }),
+        );
+      }
+      const cleanHeaders: Record<string, string> = {};
+      for (const [key, value] of headerEntries) {
+        if (
+          key.trim().length === 0 ||
+          hasDisallowedControlChars(key) ||
+          hasDisallowedControlChars(value)
+        ) {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `Invalid header name or value on external MCP server "${server.name}".`,
+            }),
+          );
+        }
+        cleanHeaders[key] = value;
+      }
+      normalized.push({
+        name: server.name,
+        type: "http",
+        url: parsedUrl.toString(),
+        ...(headerEntries.length > 0 ? { headers: cleanHeaders } : {}),
+      });
+    } else {
+      const command = server.command.trim();
+      if (hasDisallowedControlChars(command, true)) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Invalid stdio command for external MCP server "${server.name}".`,
+          }),
+        );
+      }
+      const normalizedCommand = normalizeExternalMcpCommand(command);
+      if (normalizedCommand === null || !allowedCommands.has(normalizedCommand)) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `MCP_TRANSPORT_DENIED: External stdio MCP command for "${server.name}" is disabled unless explicitly allowlisted.`,
+          }),
+        );
+      }
+      const args = (server.args ?? []).map((arg) => arg);
+      if (args.some((arg) => hasDisallowedControlChars(arg, true))) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Invalid stdio argument for external MCP server "${server.name}".`,
+          }),
+        );
+      }
+      const envEntries = Object.entries(server.env ?? {});
+      const cleanEnv: Record<string, string> = {};
+      for (const [key, value] of envEntries) {
+        if (
+          key.trim().length === 0 ||
+          hasDisallowedControlChars(key, true) ||
+          hasDisallowedControlChars(value, true)
+        ) {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `Invalid env entry for external MCP server "${server.name}".`,
+            }),
+          );
+        }
+        if (BLOCKED_EXTERNAL_MCP_STDIO_ENV_KEYS.has(key.trim().toUpperCase())) {
+          return Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `MCP_TRANSPORT_DENIED: Disallowed env override "${key}" for external MCP server "${server.name}".`,
+            }),
+          );
+        }
+        cleanEnv[key] = value;
+      }
+      normalized.push({
+        name: server.name,
+        type: "stdio",
+        command,
+        ...(args.length > 0 ? { args } : {}),
+        ...(envEntries.length > 0 ? { env: cleanEnv } : {}),
+      });
+    }
+  }
+
+  return Effect.succeed(normalized);
+}
+
+const fingerprintExternalMcpServers = Effect.fn("mcp.fingerprintExternalMcpServers")(function* (
+  servers: ReadonlyArray<ExternalMcpServerConfig>,
+) {
+  const crypto = yield* Digest.Digest;
+  const bytes = new TextEncoder().encode(stableStringify(servers));
+  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
+  return Hex.encode(digest);
+});
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
@@ -266,6 +563,53 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             message:
               "scratch:true picks its own project and folder; omit projectId and workspaceStrategy.",
           });
+        let validatedExternalMcpServers: ReadonlyArray<ExternalMcpServerConfig> | undefined;
+        let externalMcpFingerprint: string | undefined;
+        if (input.mcpServers !== undefined) {
+          const injectionPolicy: ExternalMcpInjectionPolicy =
+            input.mcpServers.length === 0
+              ? EMPTY_EXTERNAL_MCP_POLICY
+              : yield* Effect.serviceOption(ServerSettings.ServerSettingsService).pipe(
+                  Effect.flatMap(
+                    Option.match({
+                      onNone: () => Effect.succeed(EMPTY_EXTERNAL_MCP_POLICY),
+                      onSome: (service) =>
+                        service.getSettings.pipe(
+                          Effect.mapError(unavailable),
+                          Effect.map((settings) => ({
+                            allowedOrigins: normalizeAllowedOrigins(
+                              settings.mcpInjectionAllowedOrigins,
+                            ),
+                            allowedCommands: normalizeAllowedCommands(
+                              settings.mcpInjectionAllowedCommands,
+                            ),
+                          })),
+                        ),
+                    }),
+                  ),
+                );
+          validatedExternalMcpServers = yield* validateExternalMcpServers(
+            scope,
+            input.mcpServers,
+            injectionPolicy,
+          );
+          if (validatedExternalMcpServers.length > 0) {
+            externalMcpFingerprint = yield* fingerprintExternalMcpServers(
+              validatedExternalMcpServers,
+            );
+          }
+        }
+        const mcpSessionsOpt = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+        if (
+          validatedExternalMcpServers !== undefined &&
+          validatedExternalMcpServers.length > 0 &&
+          Option.isNone(mcpSessionsOpt)
+        ) {
+          return yield* new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "External MCP session store is unavailable.",
+          });
+        }
         const projectId =
           input.scratch === true
             ? (yield* ManagedProjectFolders.ManagedProjectFolders.pipe(
@@ -455,6 +799,57 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             )?.supportedRuntimeModes,
           });
         }
+        const hasExternalServers =
+          validatedExternalMcpServers !== undefined && validatedExternalMcpServers.length > 0;
+        const shouldClaimEmptySlot =
+          !replaying && input.clientRequestId !== undefined && !hasExternalServers;
+        const externalClaim =
+          Option.isSome(mcpSessionsOpt) && (hasExternalServers || shouldClaimEmptySlot || replaying)
+            ? yield* mcpSessionsOpt.value.claimOrVerifyExternalMcp(threadId, {
+                replaying,
+                servers: validatedExternalMcpServers,
+                fingerprint: externalMcpFingerprint,
+              })
+            : ({ status: "none" } as const);
+        if (externalClaim.status === "conflict") {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: externalClaim.reason,
+          });
+        }
+        if (
+          hasExternalServers &&
+          !replaying &&
+          input.clientRequestId !== undefined &&
+          externalClaim.status === "claimed" &&
+          Option.isSome(mcpSessionsOpt)
+        ) {
+          const latestShell = yield* context.threads.getThreadShell(threadId).pipe(
+            Effect.onError(() =>
+              mcpSessionsOpt.value.clearExternalMcp(threadId, externalClaim.generation, undefined, {
+                expectedInstanceId: externalClaim.instanceId,
+                forgetFingerprint: true,
+              }),
+            ),
+            Effect.mapError(unavailable),
+          );
+          if (latestShell !== null && latestShell.deletedAt === null) {
+            yield* mcpSessionsOpt.value.clearExternalMcp(
+              threadId,
+              externalClaim.generation,
+              undefined,
+              {
+                expectedInstanceId: externalClaim.instanceId,
+                forgetFingerprint: true,
+              },
+            );
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Cannot attach external mcpServers when replaying an existing thread launch.",
+            });
+          }
+        }
         const result = yield* ThreadMessageIntake.launchThread({
           commandId,
           threadId,
@@ -487,6 +882,28 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             ? {}
             : { workflowRun: input.workflowRun }),
         }).pipe(
+          externalClaim.status === "claimed" && Option.isSome(mcpSessionsOpt) && !hasExternalServers
+            ? Effect.ensuring(
+                mcpSessionsOpt.value.clearExternalMcp(
+                  threadId,
+                  externalClaim.generation,
+                  undefined,
+                  { expectedInstanceId: externalClaim.instanceId },
+                ),
+              )
+            : Effect.onError(() =>
+                externalClaim.status === "claimed" && Option.isSome(mcpSessionsOpt)
+                  ? mcpSessionsOpt.value.clearExternalMcp(
+                      threadId,
+                      externalClaim.generation,
+                      undefined,
+                      {
+                        expectedInstanceId: externalClaim.instanceId,
+                        forgetFingerprint: true,
+                      },
+                    )
+                  : Effect.void,
+              ),
           Effect.mapError((error) => {
             if (error._tag === "AttachmentClaimError") {
               return new OrchestratorMcpFailure({

@@ -213,21 +213,43 @@ export function cursorRuntimeAgentPolicy(
   };
 }
 
+const CURSOR_RESERVED_EXTERNAL_MCP_NAMES = new Set([
+  "t3-code",
+  "t3_code",
+  "t3-code-direct",
+  "t3_code_direct",
+]);
+
 export function cursorMcpServers(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
 ): Record<string, McpServerConfig> | undefined {
   if (session === undefined) {
     return undefined;
   }
-  return {
-    "t3-code": {
-      type: "http",
-      url: session.endpoint,
-      headers: {
-        Authorization: session.authorizationHeader,
-      },
+  const servers: Record<string, McpServerConfig> = {};
+  for (const external of session.externalMcpServers ?? []) {
+    if (CURSOR_RESERVED_EXTERNAL_MCP_NAMES.has(external.name.toLowerCase())) continue;
+    servers[external.name] =
+      external.type === "http"
+        ? {
+            type: "http",
+            url: external.url,
+            ...(external.headers === undefined ? {} : { headers: { ...external.headers } }),
+          }
+        : {
+            command: external.command,
+            ...(external.args === undefined ? {} : { args: [...external.args] }),
+            ...(external.env === undefined ? {} : { env: { ...external.env } }),
+          };
+  }
+  servers["t3-code"] = {
+    type: "http",
+    url: session.endpoint,
+    headers: {
+      Authorization: session.authorizationHeader,
     },
   };
+  return servers;
 }
 
 function providerSession(input: {

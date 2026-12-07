@@ -301,7 +301,15 @@ export const startsThreads = <P, A, E, R>(
         if (linked !== "stamped") yield* assertNotLinked(caller, linked.refused);
         return yield* handle(params, yield* started(caller, params));
       }),
-    (params: P) => Effect.flatMap(writingCaller, (caller) => started(caller, params)),
+    (params: P) =>
+      (params as { readonly mcpServers?: unknown }).mcpServers !== undefined
+        ? Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: "mcpServers cannot be forwarded to a remote linked environment.",
+            }),
+          )
+        : Effect.flatMap(writingCaller, (caller) => started(caller, params)),
   );
 };
 
@@ -477,6 +485,17 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
+        const requestedMcpServers =
+          "mcpServers" in params
+            ? (params as { readonly mcpServers?: ReadonlyArray<unknown> }).mcpServers
+            : undefined;
+        if (environmentId !== undefined && requestedMcpServers !== undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              "External mcpServers injection is local-only and requires omitting environmentId.",
+          });
+        }
         const target = PeerForwarding.remoteTarget(scope, environmentId);
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;

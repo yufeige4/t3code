@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { discardResponseBody, responsePayloads } from "@t3tools/shared/mcpResponsePayloads";
 
@@ -48,10 +49,49 @@ const MCP_PROTOCOL_VERSION = "2025-06-18";
 
 export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
-  readonly authorization: string;
+  readonly authorization?: string;
+  readonly extraHeaders?: Readonly<Record<string, string>>;
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
+  readonly shutdownTimeoutMs?: number;
+  readonly maxConcurrentForwards?: number;
+  readonly maxPendingForwards?: number;
+}
+
+function mergeBridgeRequestHeaders(
+  options: Pick<AcpMcpStdioBridgeOptions, "authorization" | "extraHeaders">,
+  sessionId: string | null,
+  protocolVersion: string | null,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (options.extraHeaders !== undefined) {
+    for (const [key, value] of Object.entries(options.extraHeaders)) {
+      const lower = key.toLowerCase();
+      if (
+        lower === "content-type" ||
+        lower === "accept" ||
+        lower === "mcp-session-id" ||
+        lower === "mcp-protocol-version" ||
+        (options.authorization !== undefined && lower === "authorization")
+      ) {
+        continue;
+      }
+      merged[key] = value;
+    }
+  }
+  merged["content-type"] = "application/json";
+  merged.accept = "application/json, text/event-stream";
+  if (options.authorization !== undefined) {
+    merged.authorization = options.authorization;
+  }
+  if (sessionId !== null) {
+    merged["mcp-session-id"] = sessionId;
+  }
+  if (protocolVersion !== null) {
+    merged["mcp-protocol-version"] = protocolVersion;
+  }
+  return merged;
 }
 
 function asEnvelope(value: unknown): JsonRpcEnvelope | null {
@@ -116,6 +156,7 @@ export const mcpToolSession = (
           method: "POST",
           headers: { "content-type": "application/json", ...headers() },
           body: JSON.stringify(message),
+          redirect: "error",
           signal,
         }),
       catch: bridgeError,
@@ -205,10 +246,24 @@ function callAcpMcpTool(options: {
 
 export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.Effect<void> {
   const fetchImplementation = options.fetchImplementation ?? fetch;
+  const shutdownTimeoutMs = Math.max(10, options.shutdownTimeoutMs ?? 2_000);
+  const maxConcurrentForwards = Math.max(1, options.maxConcurrentForwards ?? 16);
+  const maxPendingForwards = Math.max(
+    0,
+    options.maxPendingForwards ?? Math.max(maxConcurrentForwards * 4, 64),
+  );
+  const maxResponseConcurrency = Math.max(maxConcurrentForwards, 16);
+  const maxQueuedResponses = maxResponseConcurrency + maxPendingForwards;
+  const maxQueuedRequests = maxConcurrentForwards + maxPendingForwards;
   return Effect.gen(function* () {
     let sessionId: string | null = null;
     let protocolVersion: string | null = null;
     const running = new Set<Fiber.Fiber<void>>();
+    const forwardSemaphore = yield* Semaphore.make(maxConcurrentForwards);
+    // Client JSON-RPC responses/errors use a dedicated lane so full request concurrency never deadlocks SSE replies.
+    const responseSemaphore = yield* Semaphore.make(maxResponseConcurrency);
+    let pendingOrActiveRequests = 0;
+    let pendingOrActiveResponses = 0;
 
     const writeMessage = (message: unknown): Effect.Effect<void> =>
       Effect.sync(() => {
@@ -235,37 +290,50 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
         error: { code, message },
       });
 
-    const forward: (line: string, envelope: JsonRpcEnvelope) => Effect.Effect<void> = Effect.fn(
-      "AcpMcpStdioBridge.forward",
-    )(
-      function* (line: string, envelope: JsonRpcEnvelope) {
-        const response = yield* Effect.tryPromise({
-          try: (signal) =>
-            fetchImplementation(options.endpoint, {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                accept: "application/json, text/event-stream",
-                authorization: options.authorization,
-                ...(sessionId === null ? {} : { "mcp-session-id": sessionId }),
-                ...(protocolVersion === null ? {} : { "mcp-protocol-version": protocolVersion }),
-              },
-              body: line,
-              signal,
-            }),
-          catch: bridgeError,
-        });
-        sessionId = response.headers.get("mcp-session-id") ?? sessionId;
-        if (!response.ok) {
-          if (envelope.id !== undefined) {
-            yield* respondWithError(
-              envelope.id,
-              `T3 Code MCP endpoint responded with HTTP ${response.status}.`,
-            );
-          }
-          return yield* discardResponseBody(response);
-        }
-        yield* Stream.runForEach(responsePayloads(response, bridgeError), handleServerPayload);
+    const forward: (
+      line: string,
+      envelope: JsonRpcEnvelope,
+      forwardOptions?: { readonly isResponse?: boolean },
+    ) => Effect.Effect<void> = Effect.fn("AcpMcpStdioBridge.forward")(
+      function* (
+        line: string,
+        envelope: JsonRpcEnvelope,
+        forwardOptions?: { readonly isResponse?: boolean },
+      ) {
+        const semaphore =
+          forwardOptions?.isResponse === true ? responseSemaphore : forwardSemaphore;
+        yield* semaphore.withPermits(1)(
+          Effect.suspend(() => {
+            const controller = new AbortController();
+            return Effect.gen(function* () {
+              const response = yield* Effect.tryPromise({
+                try: () =>
+                  fetchImplementation(options.endpoint, {
+                    method: "POST",
+                    headers: mergeBridgeRequestHeaders(options, sessionId, protocolVersion),
+                    body: line,
+                    redirect: "error",
+                    signal: controller.signal,
+                  }),
+                catch: bridgeError,
+              });
+              sessionId = response.headers.get("mcp-session-id") ?? sessionId;
+              if (!response.ok) {
+                if (envelope.id !== undefined) {
+                  yield* respondWithError(
+                    envelope.id,
+                    `T3 Code MCP endpoint responded with HTTP ${response.status}.`,
+                  );
+                }
+                return yield* discardResponseBody(response);
+              }
+              yield* Stream.runForEach(
+                responsePayloads(response, bridgeError),
+                handleServerPayload,
+              );
+            }).pipe(Effect.onInterrupt(() => Effect.sync(() => controller.abort())));
+          }),
+        );
       },
       (effect, _line, envelope) =>
         effect.pipe(
@@ -286,8 +354,11 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
 
     const launch = Effect.fn("AcpMcpStdioBridge.launch")(function* (
       task: Effect.Effect<void>,
+      onSettled?: () => void,
     ): Effect.fn.Return<void> {
-      const fiber = yield* Effect.forkChild(task);
+      const tracked =
+        onSettled === undefined ? task : task.pipe(Effect.ensuring(Effect.sync(onSettled)));
+      const fiber = yield* Effect.forkChild(tracked);
       running.add(fiber);
       yield* Effect.forkChild(
         Fiber.await(fiber).pipe(
@@ -314,11 +385,37 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       const isSessionHandshake =
         envelope.method === "initialize" || envelope.method === "notifications/initialized";
       if (isResponse) {
-        return yield* launch(forward(line, envelope));
+        if (pendingOrActiveResponses >= maxQueuedResponses) {
+          return;
+        }
+        pendingOrActiveResponses += 1;
+        return yield* launch(forward(line, envelope, { isResponse: true }), () => {
+          pendingOrActiveResponses = Math.max(0, pendingOrActiveResponses - 1);
+        });
       }
+      if (pendingOrActiveRequests >= maxQueuedRequests) {
+        if (envelope.id !== undefined) {
+          return yield* respondWithError(
+            envelope.id,
+            "T3 Code MCP bridge request queue saturated.",
+            -32000,
+          );
+        }
+        return;
+      }
+      pendingOrActiveRequests += 1;
       if (isSessionHandshake) {
         const prior = sessionBarrier;
-        const fiber = yield* Effect.forkChild(prior.pipe(Effect.andThen(forward(line, envelope))));
+        const fiber = yield* Effect.forkChild(
+          prior.pipe(
+            Effect.andThen(forward(line, envelope)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                pendingOrActiveRequests = Math.max(0, pendingOrActiveRequests - 1);
+              }),
+            ),
+          ),
+        );
         running.add(fiber);
         const barrier = Fiber.await(fiber).pipe(Effect.asVoid);
         sessionBarrier = barrier;
@@ -338,7 +435,24 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       const task = sessionBarrierPending
         ? sessionBarrier.pipe(Effect.andThen(forward(line, envelope)))
         : forward(line, envelope);
-      return yield* launch(task);
+      return yield* launch(task, () => {
+        pendingOrActiveRequests = Math.max(0, pendingOrActiveRequests - 1);
+      });
+    });
+
+    const interruptPendingForwards = Effect.suspend(() => {
+      const pending = Array.from(running);
+      if (pending.length === 0) return Effect.void;
+      return Fiber.interruptAll(pending);
+    });
+
+    const cleanupRunning = Effect.suspend(() => {
+      const pending = Array.from(running);
+      if (pending.length === 0) return Effect.void;
+      return Fiber.awaitAll(pending).pipe(
+        Effect.timeoutOption(shutdownTimeoutMs),
+        Effect.flatMap((done) => (done._tag === "Some" ? Effect.void : interruptPendingForwards)),
+      );
     });
 
     // node:readline also splits on U+2028/U+2029, which JSON.stringify leaves raw inside strings.
@@ -348,8 +462,9 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
       Stream.splitLines,
       Stream.runForEach(dispatch),
       Effect.ignoreCause,
+      Effect.andThen(cleanupRunning),
+      Effect.ensuring(interruptPendingForwards),
     );
-    yield* Fiber.awaitAll(running);
   });
 }
 
@@ -368,20 +483,49 @@ export async function runAcpMcpCliFastPath(
 ): Promise<void> {
   const endpoint = process.env.T3_ACP_MCP_ENDPOINT;
   const authorization = process.env.T3_ACP_MCP_AUTHORIZATION;
-  if (endpoint === undefined || authorization === undefined) {
-    process.stderr.write(`${command} requires T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION.\n`);
+  if (endpoint === undefined) {
+    process.stderr.write(`${command} requires T3_ACP_MCP_ENDPOINT.\n`);
     process.exitCode = 2;
     return;
   }
   if (command === "acp-mcp-bridge") {
+    let extraHeaders: Record<string, string> | undefined;
+    const rawHeaders = process.env.T3_ACP_MCP_HEADERS;
+    if (rawHeaders !== undefined && rawHeaders.length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawHeaders);
+      } catch {
+        process.stderr.write("acp-mcp-bridge received malformed T3_ACP_MCP_HEADERS JSON.\n");
+        process.exitCode = 2;
+        return;
+      }
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed) ||
+        !Object.values(parsed).every((value) => typeof value === "string")
+      ) {
+        process.stderr.write("T3_ACP_MCP_HEADERS must be a JSON object of string values.\n");
+        process.exitCode = 2;
+        return;
+      }
+      extraHeaders = parsed as Record<string, string>;
+    }
     await Effect.runPromise(
       runAcpMcpStdioBridge({
         endpoint,
-        authorization,
+        ...(authorization === undefined ? {} : { authorization }),
+        ...(extraHeaders === undefined ? {} : { extraHeaders }),
         input: process.stdin,
         output: process.stdout,
       }),
     );
+    return;
+  }
+  if (authorization === undefined) {
+    process.stderr.write(`${command} requires T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION.\n`);
+    process.exitCode = 2;
     return;
   }
   const [tool, argumentsArg] = args;

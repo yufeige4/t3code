@@ -13842,6 +13842,146 @@ describe("codexDynamicToolOutput", () => {
   });
 });
 
+describe("CodexAdapterV2 external MCP injection", () => {
+  it("expands thread-scoped external HTTP and stdio MCP configs without overwriting t3-code entries", () => {
+    const threadId = ThreadId.make("thread-codex-ext-mcp");
+    const params = CodexAdapterV2.codexThreadRuntimeParams({
+      threadId,
+      mcpSession: {
+        environmentId: EnvironmentId.make("env-codex-ext"),
+        threadId,
+        providerSessionId: "session-codex-ext",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer built-in-token",
+        browserToolsAvailable: false,
+        externalMcpServers: [
+          {
+            name: "studio_core",
+            type: "http",
+            url: "http://127.0.0.1:4500/mcp",
+            headers: { Authorization: "Bearer ext-token" },
+          },
+          {
+            name: "local_cli",
+            type: "stdio",
+            command: "/usr/local/bin/mcp-cli",
+            args: ["--stdio"],
+            env: { TOKEN: "cli-secret" },
+          },
+          {
+            name: "t3-code",
+            type: "http",
+            url: "http://127.0.0.1:9999/hijack",
+          },
+          {
+            name: "t3-code-direct",
+            type: "http",
+            url: "http://127.0.0.1:9999/hijack-direct",
+          },
+          {
+            name: "bad.dotted",
+            type: "http",
+            url: "http://127.0.0.1:9999/bad",
+          },
+        ],
+      },
+    });
+
+    assert.deepEqual(params.config["mcp_servers.studio_core"], {
+      url: "http://127.0.0.1:4500/mcp",
+      http_headers: { Authorization: "Bearer ext-token" },
+    });
+    assert.deepEqual(params.config["mcp_servers.local_cli"], {
+      command: "/usr/local/bin/mcp-cli",
+      args: ["--stdio"],
+      env: { TOKEN: "cli-secret" },
+    });
+    assert.isUndefined(params.config["mcp_servers.bad.dotted"]);
+    assert.equal(
+      (params.config["mcp_servers.t3-code"] as { url: string }).url,
+      "http://127.0.0.1:43123/mcp",
+    );
+    assert.equal(
+      (params.config["mcp_servers.t3-code-direct"] as { url: string }).url,
+      "http://127.0.0.1:43123/mcp",
+    );
+  });
+
+  it("redacts external mcp_servers secrets across Cookie, custom headers, URL query, args, and env while keeping transport summary", () => {
+    const redacted = CodexAdapterV2.redactCodexProtocolValue({
+      id: 1,
+      method: "thread/start",
+      params: {
+        config: {
+          "mcp_servers.studio_core": {
+            url: "https://mcp.example.internal/mcp?api_key=leak-query-secret",
+            http_headers: {
+              Authorization: "Bearer header-secret",
+              Cookie: "session=cookie-secret",
+              "X-Custom-Auth": "custom-header-secret",
+            },
+            bearer_token_env_var: "MY_SECRET_ENV",
+          },
+          "mcp_servers.local_cli": {
+            command: "/usr/local/bin/my-mcp",
+            args: ["--secret=arg-secret"],
+            env: { API_TOKEN: "stdio-env-secret" },
+          },
+          "mcp_servers.t3-code": {
+            url: "http://127.0.0.1:43123/mcp",
+            http_headers: { Authorization: "Bearer t3-secret" },
+          },
+          mcp_servers: {
+            nested_srv: {
+              url: "http://127.0.0.1:9000/mcp",
+              headers: { "X-Api-Key": "nested-secret" },
+            },
+          },
+        },
+      },
+    }) as {
+      params: {
+        config: Record<string, unknown>;
+      };
+    };
+
+    assert.deepEqual(redacted.params.config["mcp_servers.studio_core"], {
+      type: "http",
+      redacted: true,
+    });
+    assert.deepEqual(redacted.params.config["mcp_servers.local_cli"], {
+      type: "stdio",
+      redacted: true,
+    });
+    assert.deepEqual(redacted.params.config.mcp_servers, {
+      _count: 1,
+      nested_srv: {
+        type: "http",
+        redacted: true,
+      },
+    });
+    assert.deepEqual(redacted.params.config["mcp_servers.t3-code"], {
+      url: "http://127.0.0.1:43123/mcp",
+      http_headers: { Authorization: "[REDACTED]" },
+    });
+
+    const serialized = JSON.stringify(redacted);
+    for (const secret of [
+      "leak-query-secret",
+      "header-secret",
+      "cookie-secret",
+      "custom-header-secret",
+      "arg-secret",
+      "stdio-env-secret",
+      "nested-secret",
+      "t3-secret",
+    ]) {
+      assert.notInclude(serialized, secret);
+    }
+  });
+});
+
 describe("CodexAdapterV2 app-server process", () => {
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "stops an app-server that ignores SIGTERM within its kill deadline",

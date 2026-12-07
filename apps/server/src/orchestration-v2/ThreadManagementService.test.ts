@@ -35,6 +35,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -1298,4 +1299,454 @@ it.effect(
         expect(yield* Queue.size(started)).toBe(0);
       }).pipe(Effect.provide(layerTest));
     }),
+);
+
+it.effect("clears external MCP on settleThread only when orchestrator dispatch succeeds", () =>
+  Effect.gen(function* () {
+    const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    const threadId = ThreadId.make("thread:settle-ext-mcp");
+    yield* mcpSessions.registerExternalMcp(
+      threadId,
+      [{ name: "ext-settle", type: "http", url: "http://127.0.0.1:4150/mcp" }],
+      "fp-settle",
+    );
+
+    let shouldFail = true;
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          dispatch: (command) =>
+            shouldFail
+              ? Effect.fail(
+                  new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause: "Thread is pinned",
+                  }),
+                )
+              : Effect.succeed({ sequence: 42, storedEvents: [] }),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+
+    const failed = yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      return yield* threads
+        .settleThread({
+          threadId,
+          commandId: CommandId.make("command:settle:fail"),
+          byOwnAgent: false,
+        })
+        .pipe(Effect.flip);
+    }).pipe(Effect.provide(layerTest));
+    expect(failed._tag).toBe("OrchestratorDispatchError");
+    expect(yield* mcpSessions.readExternalMcp(threadId)).toBeDefined();
+
+    shouldFail = false;
+    const settled = yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      return yield* threads.settleThread({
+        threadId,
+        commandId: CommandId.make("command:settle:ok"),
+        byOwnAgent: false,
+      });
+    }).pipe(Effect.provide(layerTest));
+    expect(settled).toEqual({ sequence: 42 });
+    expect(yield* mcpSessions.readExternalMcp(threadId)).toBeUndefined();
+  }).pipe(Effect.provide(McpProviderSessions.layer)),
+);
+
+it.effect(
+  "clears external MCP on thread.stop, thread.auto-settle, and queued-run cancellation only when no active run remains",
+  () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const projectId = ProjectId.make("project:ext-lifecycle");
+      const threadId = ThreadId.make("thread:ext-lifecycle");
+      const queuedRunId = RunId.make("run:ext-queued");
+      const activeRunId = RunId.make("run:ext-active");
+
+      let failDispatch = true;
+      let includeActiveRun = true;
+      let queuedCancelled = false;
+
+      const layerTest = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.sync(
+                () =>
+                  ({
+                    thread: { id: threadId, projectId, deletedAt: null },
+                    runs: [
+                      ...(includeActiveRun
+                        ? [{ id: activeRunId, ordinal: 1, status: "running" as const }]
+                        : []),
+                      {
+                        id: queuedRunId,
+                        ordinal: 2,
+                        status: queuedCancelled ? ("cancelled" as const) : ("queued" as const),
+                      },
+                    ],
+                    providerTurns: [],
+                  }) as unknown as OrchestrationV2ThreadProjection,
+              ),
+            dispatch: (command) => {
+              if (failDispatch) {
+                return Effect.fail(
+                  new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                    cause: "Simulated dispatch error",
+                  }),
+                );
+              }
+              return Effect.sync(() => {
+                if (command.type === "queued-run.cancel") {
+                  queuedCancelled = true;
+                }
+                return { sequence: 99, storedEvents: [] };
+              });
+            },
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+
+      // 1. thread.stop preserves on dispatch error and clears on dispatch success.
+      yield* mcpSessions.registerExternalMcp(
+        threadId,
+        [{ name: "ext-stop", type: "http", url: "http://127.0.0.1:4151/mcp" }],
+        "fp-stop",
+      );
+      const stopFailed = yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        return yield* threads
+          .dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("cmd:stop:fail"),
+            threadId,
+          })
+          .pipe(Effect.flip);
+      }).pipe(Effect.provide(layerTest));
+      expect(stopFailed._tag).toBe("OrchestratorDispatchError");
+      expect(yield* mcpSessions.readExternalMcp(threadId)).toBeDefined();
+
+      failDispatch = false;
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("cmd:stop:ok"),
+          threadId,
+        });
+      }).pipe(Effect.provide(layerTest));
+      expect(yield* mcpSessions.readExternalMcp(threadId)).toBeUndefined();
+
+      // 2. thread.auto-settle clears external MCP.
+      yield* mcpSessions.registerExternalMcp(
+        threadId,
+        [{ name: "ext-auto-settle", type: "http", url: "http://127.0.0.1:4152/mcp" }],
+        "fp-auto-settle",
+      );
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.dispatch({
+          type: "thread.auto-settle",
+          commandId: CommandId.make("cmd:auto-settle"),
+          threadId,
+          snapshotAt: yield* DateTime.now,
+        });
+      }).pipe(Effect.provide(layerTest));
+      expect(yield* mcpSessions.readExternalMcp(threadId)).toBeUndefined();
+
+      // 3. queued-run.cancel preserves external MCP while another active run exists, clears once none remain.
+      yield* mcpSessions.registerExternalMcp(
+        threadId,
+        [{ name: "ext-queued", type: "http", url: "http://127.0.0.1:4153/mcp" }],
+        "fp-queued",
+      );
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.interruptThread({
+          projectId,
+          commandId: CommandId.make("cmd:cancel:still-running"),
+          threadId,
+          runId: queuedRunId,
+        });
+      }).pipe(Effect.provide(layerTest));
+      expect(yield* mcpSessions.readExternalMcp(threadId)).toBeDefined();
+
+      includeActiveRun = false;
+      queuedCancelled = false;
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.interruptThread({
+          projectId,
+          commandId: CommandId.make("cmd:cancel:last-run"),
+          threadId,
+          runId: queuedRunId,
+        });
+      }).pipe(Effect.provide(layerTest));
+      expect(yield* mcpSessions.readExternalMcp(threadId)).toBeUndefined();
+
+      // 4. Commands started when no external binding exists never wipe a newer binding registered during dispatch.
+      let registerDuringDispatch = false;
+      const raceServiceLayer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  archivedAt: null,
+                },
+                runs: [],
+                messages: [],
+                providerTurns: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: () =>
+              Effect.gen(function* () {
+                if (registerDuringDispatch) {
+                  yield* mcpSessions.registerExternalMcp(
+                    threadId,
+                    [{ name: "ext-newer", type: "http", url: "http://127.0.0.1:4190/mcp" }],
+                    "fp-newer",
+                  );
+                }
+                return { sequence: 100, storedEvents: [] };
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions)),
+        Layer.provide(layerReceiptsTest),
+      );
+      const mcpInstanceId = yield* mcpSessions.getInstanceId();
+      registerDuringDispatch = true;
+      for (const command of [
+        {
+          type: "thread.stop" as const,
+          commandId: CommandId.make("cmd:race-stop"),
+          threadId,
+        },
+        {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("cmd:race-archive"),
+          threadId,
+        },
+        {
+          type: "thread.delete" as const,
+          commandId: CommandId.make("cmd:race-delete"),
+          threadId,
+        },
+      ]) {
+        yield* mcpSessions.clearExternalMcp(threadId, undefined, undefined, {
+          expectedInstanceId: mcpInstanceId,
+        });
+        expect(yield* mcpSessions.readExternalMcpBinding(threadId)).toBeUndefined();
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* threads.dispatch(command);
+        }).pipe(Effect.provide(raceServiceLayer));
+        expect((yield* mcpSessions.readExternalMcp(threadId))?.[0]?.name).toBe("ext-newer");
+      }
+
+      // 5. queued-run.cancel via interruptThread also skips clear when no binding existed at entry.
+      const queuedRaceServiceLayer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  archivedAt: null,
+                },
+                runs: [{ id: queuedRunId, status: "queued" }],
+                messages: [],
+                providerTurns: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: () =>
+              Effect.gen(function* () {
+                yield* mcpSessions.registerExternalMcp(
+                  threadId,
+                  [{ name: "ext-queued-newer", type: "http", url: "http://127.0.0.1:4191/mcp" }],
+                  "fp-queued-newer",
+                );
+                return { sequence: 101, storedEvents: [] };
+              }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions)),
+        Layer.provide(layerReceiptsTest),
+      );
+      yield* mcpSessions.clearExternalMcp(threadId, undefined, undefined, {
+        expectedInstanceId: mcpInstanceId,
+      });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* threads.interruptThread({
+          projectId,
+          commandId: CommandId.make("cmd:race-queued-cancel"),
+          threadId,
+          runId: queuedRunId,
+        });
+      }).pipe(Effect.provide(queuedRaceServiceLayer));
+      expect((yield* mcpSessions.readExternalMcp(threadId))?.[0]?.name).toBe("ext-queued-newer");
+
+      // 6. Projection read failure surfaces OrchestratorProjectionError instead of silently skipping cleanup,
+      // and already_terminal interrupt clears when no active runs remain.
+      let failRecordsRead = true;
+      let terminalOnly = false;
+      const errOrTerminalLayer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () => {
+              if (failRecordsRead) {
+                return Effect.fail(
+                  new Orchestrator.OrchestratorProjectionError({
+                    threadId,
+                    cause: new Error("simulated projection read failure"),
+                  }),
+                );
+              }
+              return Effect.succeed({
+                thread: {
+                  id: threadId,
+                  projectId,
+                  deletedAt: null,
+                  archivedAt: null,
+                },
+                runs: terminalOnly
+                  ? [{ id: queuedRunId, status: "cancelled" as const }]
+                  : [
+                      { id: activeRunId, status: "running" as const },
+                      { id: queuedRunId, status: "cancelled" as const },
+                    ],
+                messages: [],
+                providerTurns: [],
+              } as unknown as OrchestrationV2ThreadProjection);
+            },
+            dispatch: () => Effect.succeed({ sequence: 102, storedEvents: [] }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions)),
+        Layer.provide(layerReceiptsTest),
+      );
+      yield* mcpSessions.registerExternalMcp(
+        threadId,
+        [{ name: "ext-fail-surface", type: "http", url: "http://127.0.0.1:4192/mcp" }],
+        "fp-fail-surface",
+      );
+      const cancelReadErr = yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        return yield* threads
+          .dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make("cmd:cancel-read-err"),
+            threadId,
+            runId: queuedRunId,
+          })
+          .pipe(Effect.flip);
+      }).pipe(Effect.provide(errOrTerminalLayer));
+      expect(cancelReadErr._tag).toBe("OrchestratorProjectionError");
+      expect((yield* mcpSessions.readExternalMcp(threadId))?.[0]?.name).toBe("ext-fail-surface");
+
+      // already_terminal still preserves binding while another run is active, and clears once all runs are terminal.
+      failRecordsRead = false;
+      const stillActiveTerminal = yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        return yield* threads.interruptThread({
+          projectId,
+          commandId: CommandId.make("cmd:already-terminal-active"),
+          threadId,
+          runId: queuedRunId,
+        });
+      }).pipe(Effect.provide(errOrTerminalLayer));
+      expect(stillActiveTerminal.type).toBe("already_terminal");
+      expect((yield* mcpSessions.readExternalMcp(threadId))?.[0]?.name).toBe("ext-fail-surface");
+
+      terminalOnly = true;
+      const allTerminal = yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        return yield* threads.interruptThread({
+          projectId,
+          commandId: CommandId.make("cmd:already-terminal-clear"),
+          threadId,
+          runId: queuedRunId,
+        });
+      }).pipe(Effect.provide(errOrTerminalLayer));
+      expect(allTerminal.type).toBe("already_terminal");
+      expect(yield* mcpSessions.readExternalMcp(threadId)).toBeUndefined();
+
+      // 6. Replayed settle/archive/delete command receipts skip external MCP cleanup on newer bindings.
+      const replayThreadId = ThreadId.make("thread:dispatch-replay-skip");
+      yield* mcpSessions.registerExternalMcp(
+        replayThreadId,
+        [{ name: "ext-replayed-keep", type: "http", url: "http://127.0.0.1:4193/mcp" }],
+        "fp-replayed-keep",
+      );
+      const replayServiceLayer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: {
+                  id: replayThreadId,
+                  projectId,
+                  deletedAt: null,
+                  archivedAt: null,
+                },
+                runs: [],
+                messages: [],
+                providerTurns: [],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: () => Effect.succeed({ sequence: 200, storedEvents: [], replayed: true }),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Layer.succeed(McpProviderSessions.McpProviderSessions, mcpSessions)),
+        Layer.provide(layerReceiptsTest),
+      );
+      for (const replayCommand of [
+        {
+          type: "thread.settle" as const,
+          commandId: CommandId.make("cmd:replay-settle"),
+          threadId: replayThreadId,
+        },
+        {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("cmd:replay-archive"),
+          threadId: replayThreadId,
+        },
+        {
+          type: "thread.delete" as const,
+          commandId: CommandId.make("cmd:replay-delete"),
+          threadId: replayThreadId,
+        },
+      ]) {
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* threads.dispatch(replayCommand);
+        }).pipe(Effect.provide(replayServiceLayer));
+        expect((yield* mcpSessions.readExternalMcp(replayThreadId))?.[0]?.name).toBe(
+          "ext-replayed-keep",
+        );
+      }
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
 );

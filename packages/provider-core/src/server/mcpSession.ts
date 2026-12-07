@@ -7,6 +7,21 @@ import type * as Effect from "effect/Effect";
  */
 export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
 
+export type ExternalMcpServerConfig =
+  | {
+      readonly name: string;
+      readonly type: "http";
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly name: string;
+      readonly type: "stdio";
+      readonly command: string;
+      readonly args?: ReadonlyArray<string>;
+      readonly env?: Readonly<Record<string, string>>;
+    };
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -20,6 +35,10 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
+  /** Memory-only per-thread external MCP servers injected by an authorized local control plane. */
+  readonly externalMcpServers?: ReadonlyArray<ExternalMcpServerConfig>;
+  /** Monotonic generation of the currently bound external MCP configuration, if any. */
+  readonly externalMcpGeneration?: number;
 }
 
 export function withAgentDeviceEnvironment(

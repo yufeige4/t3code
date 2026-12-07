@@ -13673,6 +13673,127 @@ describe("AcpAdapterV2", () => {
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "injects thread-scoped external HTTP and stdio MCP servers into session/new without overwriting t3-code",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const protocolEvents = yield* Queue.bounded<EffectAcpProtocol.AcpProtocolLogEvent>(256);
+        const instanceId = ProviderInstanceId.make("acp-ext-mcp-test");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              protocolEvents,
+            }),
+          },
+          selfInvocation,
+          clientTerminals: {},
+        });
+        const threadId = ThreadId.make("thread-acp-ext-mcp");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.registerExternalMcp(
+          threadId,
+          [
+            {
+              name: "studio_core",
+              type: "http",
+              url: "http://127.0.0.1:4600/mcp",
+              headers: {
+                Authorization: "Bearer ext-acp-secret",
+                "X-Agent-Id": "curator",
+              },
+            },
+            {
+              name: "local_cli",
+              type: "stdio",
+              command: "/usr/local/bin/ext-mcp",
+              args: ["--acp"],
+              env: { EXT_TOKEN: "stdio-secret" },
+            },
+            {
+              name: "t3-code",
+              type: "http",
+              url: "http://127.0.0.1:9999/hijack",
+            },
+          ],
+          "fp-acp-ext",
+        );
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("environment-acp-ext-mcp"),
+          threadId,
+          providerSessionId: "mcp-session-acp-ext",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer acp-built-in-token",
+          browserToolsAvailable: false,
+        });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-acp-ext-mcp"),
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+
+        const newRequestEvent = Option.getOrThrow(
+          yield* Stream.fromQueue(protocolEvents).pipe(
+            Stream.filter(
+              (event) =>
+                event.direction === "outgoing" && rawProtocolMethod(event) === "session/new",
+            ),
+            Stream.runHead,
+          ),
+        );
+        const newRequest = Option.getOrThrow(
+          Option.fromNullishOr(rawProtocolRequest(newRequestEvent)),
+        );
+        const mcpServers = (newRequest.params as { mcpServers: Array<Record<string, unknown>> })
+          .mcpServers;
+        assert.deepEqual(
+          mcpServers.map((entry) => entry.name),
+          ["t3-code", "studio_core", "local_cli"],
+        );
+        const builtIn = mcpServers[0] as { env?: Array<{ name: string; value: string }> };
+        assert.includeDeepMembers(builtIn.env ?? [], [
+          { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:43123/mcp" },
+          { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer acp-built-in-token" },
+        ]);
+        const extHttp = mcpServers[1] as { env?: Array<{ name: string; value: string }> };
+        assert.includeDeepMembers(extHttp.env ?? [], [
+          { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:4600/mcp" },
+          { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer ext-acp-secret" },
+          {
+            name: "T3_ACP_MCP_HEADERS",
+            value: JSON.stringify({
+              Authorization: "Bearer ext-acp-secret",
+              "X-Agent-Id": "curator",
+            }),
+          },
+        ]);
+        assert.deepEqual(mcpServers[2], {
+          type: "stdio",
+          name: "local_cli",
+          command: "/usr/local/bin/ext-mcp",
+          args: ["--acp"],
+          env: [{ name: "EXT_TOKEN", value: "stdio-secret" }],
+        });
+      }).pipe(Effect.provide(layerTest)),
+  );
 });
 
 describe("acpPostSettleContinuationOfferEvidence", () => {

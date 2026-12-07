@@ -3221,6 +3221,179 @@ describe("CursorAdapterV2", () => {
     assert.notInclude(logged, "secret-cursor-mcp-token");
   });
 
+  it.effect(
+    "merges external HTTP and stdio MCP servers in memory without overwriting t3-code or writing .cursor/mcp.json",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const scratch = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-ext-mcp-" });
+        const cwd = path.join(scratch, "workspace");
+        const home = path.join(scratch, "home");
+        yield* fileSystem.makeDirectory(cwd, { recursive: true });
+        yield* fileSystem.makeDirectory(home, { recursive: true });
+
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-ext-mcp-thread");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.registerExternalMcp(
+          threadId,
+          [
+            {
+              name: "studio_core",
+              type: "http",
+              url: "http://127.0.0.1:4602/mcp",
+              headers: { Authorization: "Bearer ext-cursor-secret" },
+            },
+            {
+              name: "local_cli",
+              type: "stdio",
+              command: "/usr/local/bin/ext-mcp",
+              args: ["--cursor"],
+              env: { EXT_CURSOR: "secret" },
+            },
+            {
+              name: "t3-code",
+              type: "http",
+              url: "http://127.0.0.1:9999/hijack",
+            },
+          ],
+          "fp-cursor-ext",
+        );
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("cursor-ext-env"),
+          threadId,
+          providerSessionId: "cursor-ext-session",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer built-in-cursor-token",
+          browserToolsAvailable: false,
+        });
+
+        const merged = cursorMcpServers(yield* mcpSessions.read(threadId));
+        assert.deepEqual(merged, {
+          studio_core: {
+            type: "http",
+            url: "http://127.0.0.1:4602/mcp",
+            headers: { Authorization: "Bearer ext-cursor-secret" },
+          },
+          local_cli: {
+            command: "/usr/local/bin/ext-mcp",
+            args: ["--cursor"],
+            env: { EXT_CURSOR: "secret" },
+          },
+          "t3-code": {
+            type: "http",
+            url: "http://127.0.0.1:43123/mcp",
+            headers: { Authorization: "Bearer built-in-cursor-token" },
+          },
+        });
+
+        let sentMcpServers: Record<string, unknown> | undefined;
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd,
+        });
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: home, CURSOR_DATA_DIR: home },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-ext",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: (sendInput: {
+                  readonly options?: { readonly mcpServers?: Record<string, unknown> };
+                }) => {
+                  sentMcpServers = sendInput.options?.mcpServers;
+                  return Effect.die("sent");
+                },
+              } as never),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd })),
+        );
+
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-ext-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime
+          .ensureThread({ threadId, modelSelection, runtimePolicy })
+          .pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provideService(HostProcess.Environment, {}),
+          );
+        const now = yield* DateTime.now;
+        yield* runtime
+          .startTurn({
+            threadId,
+            providerThread,
+            modelSelection,
+            runtimePolicy,
+            runId: RunId.make("cursor-ext-run-1"),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("cursor-ext-attempt-1"),
+            rootNodeId: NodeId.make("cursor-ext-root-1"),
+            appThread: {
+              id: threadId,
+              projectId: ProjectId.make("cursor-ext-project"),
+              createdBy: "user",
+              creationSource: "web",
+              title: "Cursor Ext MCP",
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: threadId,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            message: {
+              messageId: MessageId.make("cursor-ext-message-1"),
+              createdBy: "user",
+              creationSource: "web",
+              text: "Hello.",
+              attachments: [],
+            },
+          })
+          .pipe(
+            Effect.exit,
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provideService(HostProcess.Environment, {}),
+          );
+
+        assert.deepEqual(sentMcpServers, merged);
+        assert.isFalse(yield* fileSystem.exists(path.join(cwd, ".cursor", "mcp.json")));
+        assert.isFalse(yield* fileSystem.exists(path.join(home, ".cursor", "mcp.json")));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
   it("loads project settings only when runtime policy permits unrestricted execution", () => {
     const input = {
       modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "composer-2.5" },

@@ -33,6 +33,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
@@ -120,6 +121,9 @@ export const layerExecutor: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectionMaintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
     const settings = yield* ServerSettings.ServerSettingsService;
+    const layerMcpSessionsOpt = yield* Effect.serviceOption(
+      McpProviderSessions.McpProviderSessions,
+    );
     const startRun = (
       effect: EffectOutbox.OrchestrationEffectV2,
       runId: RunId,
@@ -188,15 +192,36 @@ export const layerExecutor: Layer.Layer<
               ),
             );
           }
-          case "provider-session.detach":
+          case "provider-session.detach": {
+            const hasExternalInstanceGuard =
+              typeof effect.request.expectedExternalMcpInstanceId === "string";
+            const hasMcpCredentialGuard =
+              typeof effect.request.expectedMcpInstanceId === "string" &&
+              typeof effect.request.expectedMcpCredentialId === "string";
             return providerSessions
               .detach({
                 providerSessionId: effect.request.providerSessionId,
                 threadId: effect.threadId,
                 ...(effect.request.detail === undefined ? {} : { detail: effect.request.detail }),
-                ...(effect.request.revokeMcpCredential === undefined
-                  ? {}
-                  : { revokeMcpCredential: effect.request.revokeMcpCredential }),
+                ...(hasMcpCredentialGuard && effect.request.revokeMcpCredential === true
+                  ? {
+                      revokeMcpCredential: true,
+                      expectedMcpCredentialId: effect.request.expectedMcpCredentialId,
+                      expectedMcpInstanceId: effect.request.expectedMcpInstanceId,
+                    }
+                  : {}),
+                ...(hasExternalInstanceGuard && effect.request.clearExternalMcp !== undefined
+                  ? { clearExternalMcp: effect.request.clearExternalMcp }
+                  : {}),
+                ...(hasExternalInstanceGuard &&
+                effect.request.expectedExternalMcpGeneration !== undefined
+                  ? {
+                      expectedExternalMcpGeneration: effect.request.expectedExternalMcpGeneration,
+                    }
+                  : {}),
+                ...(hasExternalInstanceGuard
+                  ? { expectedExternalMcpInstanceId: effect.request.expectedExternalMcpInstanceId }
+                  : {}),
               })
               .pipe(
                 Effect.mapError(
@@ -208,6 +233,7 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          }
           case "provider-session.apply-model-selection":
             return providerTurnControl
               .applyModelSelection({
@@ -626,17 +652,81 @@ export const layerExecutor: Layer.Layer<
             );
           // Archive and delete queue this one per-thread teardown, so it also releases the
           // thread's device claims; the devices stay booted for other threads.
-          case "terminal.cleanup":
-            return Effect.partition(
-              [
+          case "terminal.cleanup": {
+            const {
+              externalMcpGeneration: expectedExternalMcpGeneration,
+              externalMcpInstanceId: expectedExternalMcpInstanceId,
+              mcpCredentialId,
+              mcpInstanceId,
+            } = effect.request;
+            return Effect.gen(function* () {
+              // Skip stale terminal cleanups before terminating terminals/devices if re-activated before delivery.
+              const thread = yield* projectionStore.getThread(effect.threadId).pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+                }),
+              );
+              if (thread !== null && thread.archivedAt === null && thread.deletedAt === null) {
+                return;
+              }
+              const isDeleted = thread === null || thread.deletedAt !== null;
+              const externalMcpCleanup = Effect.gen(function* () {
+                if (typeof mcpCredentialId === "string" && typeof mcpInstanceId === "string") {
+                  yield* providerSessions.revokeMcpCredentialIfMatched({
+                    threadId: effect.threadId,
+                    expectedMcpCredentialId: mcpCredentialId,
+                    expectedMcpInstanceId: mcpInstanceId,
+                  });
+                }
+                const sessionsOpt = Option.isSome(layerMcpSessionsOpt)
+                  ? layerMcpSessionsOpt
+                  : yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+                if (Option.isNone(sessionsOpt)) return;
+                if (
+                  typeof expectedExternalMcpGeneration === "number" &&
+                  typeof expectedExternalMcpInstanceId === "string"
+                ) {
+                  yield* sessionsOpt.value.clearExternalMcp(
+                    effect.threadId,
+                    expectedExternalMcpGeneration,
+                    undefined,
+                    {
+                      expectedInstanceId: expectedExternalMcpInstanceId,
+                      forgetFingerprint: isDeleted,
+                    },
+                  );
+                } else if (
+                  expectedExternalMcpGeneration === null &&
+                  typeof expectedExternalMcpInstanceId === "string" &&
+                  isDeleted
+                ) {
+                  yield* sessionsOpt.value.clearExternalMcp(effect.threadId, undefined, undefined, {
+                    expectedInstanceId: expectedExternalMcpInstanceId,
+                    forgetFingerprint: true,
+                    onlyIfUnbound: true,
+                  });
+                }
+              });
+              const cleanupTasks: ReadonlyArray<
+                Effect.Effect<
+                  void,
+                  | ResourceCleanupService.ResourceCleanupError
+                  | Exclude<
+                      ProjectionStore.ProjectionStoreV2Error,
+                      ProjectionStore.ProjectionStoreThreadNotFoundError
+                    >
+                >
+              > = [
                 resourceCleanup.cleanupTerminals(effect.threadId),
                 resourceCleanup.cleanupDevices(effect.threadId),
-              ],
-              (cleanup) => cleanup,
-            ).pipe(
-              Effect.flatMap(([, [failure]]) =>
-                failure === undefined ? Effect.void : Effect.fail(failure),
-              ),
+                externalMcpCleanup,
+              ];
+              yield* Effect.partition(cleanupTasks, (cleanup) => cleanup).pipe(
+                Effect.flatMap(([, [failure]]) =>
+                  failure === undefined ? Effect.void : Effect.fail(failure),
+                ),
+              );
+            }).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
@@ -646,6 +736,46 @@ export const layerExecutor: Layer.Layer<
                   }),
               ),
             );
+          }
+          case "external-mcp.cleanup": {
+            const { externalMcpGeneration, externalMcpInstanceId, onlyIfNoActiveRuns } =
+              effect.request;
+            return Effect.gen(function* () {
+              if (typeof externalMcpInstanceId !== "string") return;
+              const sessionsOpt = Option.isSome(layerMcpSessionsOpt)
+                ? layerMcpSessionsOpt
+                : yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+              if (Option.isNone(sessionsOpt)) return;
+              if (onlyIfNoActiveRuns === true) {
+                const projection = yield* projectionStore
+                  .getThreadRecords(effect.threadId, ["runs"])
+                  .pipe(
+                    Effect.catchTags({
+                      ProjectionStoreThreadNotFoundError: () => Effect.succeed({ runs: [] }),
+                    }),
+                  );
+                const hasLiveOrQueued = projection.runs.some(
+                  (run) => !ThreadManagementService.isTerminalRunStatus(run.status),
+                );
+                if (hasLiveOrQueued) return;
+              }
+              yield* sessionsOpt.value.clearExternalMcp(
+                effect.threadId,
+                externalMcpGeneration,
+                undefined,
+                { expectedInstanceId: externalMcpInstanceId },
+              );
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
           case "preview.cleanup":
             return resourceCleanup.cleanupPreviews(effect.threadId).pipe(
               Effect.mapError(

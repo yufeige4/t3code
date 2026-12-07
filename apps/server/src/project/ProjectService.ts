@@ -28,6 +28,7 @@ import * as Schema from "effect/Schema";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import {
@@ -209,6 +210,7 @@ export const make = Effect.gen(function* () {
     Effect.provide(ProcessRunner.layer),
   );
   const scope = yield* Effect.scope;
+  const layerMcpSessionsOpt = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
   const projectLocks = yield* KeyedLock.make<ProjectId>();
   const workspaceLocks = yield* KeyedLock.make<string>();
 
@@ -731,12 +733,34 @@ export const make = Effect.gen(function* () {
       threadId,
     };
     const now = yield* DateTime.now;
+    const mcpSessionsOpt = Option.isSome(layerMcpSessionsOpt)
+      ? layerMcpSessionsOpt
+      : yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+    const deletionBinding = Option.isSome(mcpSessionsOpt)
+      ? yield* mcpSessionsOpt.value.readExternalMcpBinding(threadId)
+      : undefined;
+    const deletionMcpSession = Option.isSome(mcpSessionsOpt)
+      ? yield* mcpSessionsOpt.value.read(threadId)
+      : undefined;
+    const deletionMcpInstanceId = Option.isSome(mcpSessionsOpt)
+      ? yield* mcpSessionsOpt.value.getInstanceId()
+      : undefined;
+    const externalMcpGeneration = Option.isSome(mcpSessionsOpt)
+      ? (deletionBinding?.generation ?? null)
+      : undefined;
+    const externalMcpInstanceId = deletionBinding?.instanceId ?? deletionMcpInstanceId;
     const plan = yield* planThreadDeletion({
       command,
       projection,
       attachmentIds: yield* threadProjections.getThreadAttachmentIds(threadId),
       now,
       idAllocator,
+      ...(externalMcpGeneration === undefined ? {} : { externalMcpGeneration }),
+      ...(externalMcpInstanceId === undefined ? {} : { externalMcpInstanceId }),
+      ...(deletionMcpSession === undefined
+        ? {}
+        : { mcpCredentialId: deletionMcpSession.providerSessionId }),
+      ...(deletionMcpInstanceId === undefined ? {} : { mcpInstanceId: deletionMcpInstanceId }),
     });
     const committed = yield* eventSink.commitCommand({
       commandId: command.commandId,

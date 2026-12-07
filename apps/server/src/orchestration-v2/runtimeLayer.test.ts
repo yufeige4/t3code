@@ -66,6 +66,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -14815,4 +14816,306 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
         }),
     );
   },
+);
+
+it.effect(
+  "thread.archive revokes MCP credentials after plain detach via terminal.cleanup and detaches error-state sessions",
+  () =>
+    Effect.gen(function* () {
+      const revokedCredentials: Array<string> = [];
+      const unloadedNativeThreadIds: Array<string> = [];
+      const multiTenantCapabilities = {
+        ...CodexProviderCapabilitiesV2,
+        sessions: {
+          ...CodexProviderCapabilitiesV2.sessions,
+          supportsMultipleProviderThreadsPerSession: true,
+        },
+      };
+      const archiveOrchestrationAdapter = {
+        ...orchestrationAdapter,
+        getCapabilities: () => Effect.succeed(multiTenantCapabilities),
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const openedAt = yield* DateTime.now;
+            return {
+              instanceId: modelSelection.instanceId,
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerSession: {
+                id: input.providerSessionId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                status: "ready",
+                cwd: input.runtimePolicy.cwd ?? process.cwd(),
+                model: input.modelSelection.model,
+                capabilities: multiTenantCapabilities,
+                createdAt: openedAt,
+                updatedAt: openedAt,
+                lastError: null,
+              },
+              events: Stream.never,
+              ensureThread: () => Effect.die("ensureThread unused in test"),
+              resumeThread: () => Effect.die("resumeThread unused in test"),
+              startTurn: () => Effect.void,
+              steerTurn: () => Effect.void,
+              interruptTurn: () => Effect.void,
+              unloadThread: ({ providerThread }) =>
+                Effect.sync(() => {
+                  unloadedNativeThreadIds.push(providerThread.nativeThreadRef?.nativeId ?? "");
+                }),
+              respondToRuntimeRequest: () => Effect.void,
+              readThreadSnapshot: () => Effect.die("readThreadSnapshot unused in test"),
+              rollbackThread: () => Effect.die("rollbackThread unused in test"),
+              forkThread: () => Effect.die("forkThread unused in test"),
+            } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          }),
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+      const archiveProviderInstance = {
+        ...providerInstance,
+        orchestrationAdapter: archiveOrchestrationAdapter,
+      } satisfies ProviderInstance;
+      const archiveProviderRegistryLayer = Layer.merge(
+        ModelManifest.layerTest,
+        Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+          getInstance: (instanceId) =>
+            Effect.succeed(
+              instanceId === archiveProviderInstance.instanceId
+                ? archiveProviderInstance
+                : [
+                    alternateProviderInstance,
+                    claudeProviderInstance,
+                    antigravityProviderInstance,
+                  ].find((instance) => instanceId === instance.instanceId),
+            ),
+          listInstances: Effect.succeed([
+            archiveProviderInstance,
+            alternateProviderInstance,
+            claudeProviderInstance,
+            antigravityProviderInstance,
+          ]),
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.never,
+        }),
+      );
+      const registryLayer = Layer.succeed(
+        McpSessionRegistry.McpSessionRegistry,
+        McpSessionRegistry.McpSessionRegistry.of({
+          issue: ({ threadId, providerInstanceId }) =>
+            Effect.succeed({
+              config: {
+                environmentId: EnvironmentId.make("environment:mcp-archive-test"),
+                threadId,
+                providerSessionId: `mcp-archive:${threadId}`,
+                providerInstanceId,
+                endpoint: "http://127.0.0.1/mcp",
+                authorizationHeader: `Bearer mcp-archive:${threadId}`,
+                browserToolsAvailable: false,
+              },
+            }),
+          resolve: () => Effect.undefined,
+          touch: () => Effect.void,
+          revokeProviderSession: (providerSessionId) =>
+            Effect.sync(() => {
+              revokedCredentials.push(providerSessionId);
+            }),
+          revokeThread: () => Effect.void,
+          revokeAll: Effect.void,
+        }),
+      );
+      const mcpSessionsLayer = McpProviderSessions.layer;
+      const dbLayer = SqlitePersistence.layerMemory;
+      const testLayer = Layer.mergeAll(
+        RuntimeLayer.layer,
+        RuntimeLayer.layerEventSink,
+        ProjectStore.layer,
+        ProjectionStore.layer,
+        EffectOutbox.layer,
+        ThreadCommandExecutor.layer,
+      ).pipe(
+        Layer.provideMerge(registryLayer),
+        Layer.provideMerge(mcpSessionsLayer),
+        Layer.provideMerge(dbLayer),
+        Layer.provide(layerCheckpointStoreTest),
+        Layer.provide(layerServerConfig),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(archiveProviderRegistryLayer),
+        Layer.provide(layerGitWorkflowTest),
+        Layer.provide(layerProjectServiceTest),
+        Layer.provide(layerPlatformTest),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const events = yield* EventSink.EventSinkV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const projectId = ProjectId.make("project:archive-mcp-cleanup");
+        const plainDetachedThread = ThreadId.make("thread:archive-after-plain-detach");
+        const errorSessionThread = ThreadId.make("thread:archive-error-session");
+
+        for (const threadId of [plainDetachedThread, errorSessionThread]) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId,
+            title: `Archive cleanup ${threadId}`,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+        }
+
+        // Case (a): live shared session opened through ProviderSessionManager.open undergoes real plain detach
+        // (thread.metadata.update -> Orchestrator provider-session.detached -> worker.drain()), keeping its MCP
+        // credential alive while detached from the shared session, then thread.archive revokes it via terminal.cleanup.
+        const plainSessionId = ProviderSessionId.make(`${plainDetachedThread}:plain-session`);
+        yield* sessionManager.open({
+          threadId: plainDetachedThread,
+          providerSessionId: plainSessionId,
+          modelSelection,
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          },
+        });
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(`${plainDetachedThread}:provider-thread`),
+              type: "provider-thread.updated",
+              threadId: plainDetachedThread,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: ProviderThreadId.make(`${plainDetachedThread}:provider-thread`),
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                providerSessionId: plainSessionId,
+                appThreadId: plainDetachedThread,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: "native-plain-detach-archive",
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        assert.isTrue(yield* sessionManager.isLive(plainSessionId));
+        assert.lengthOf(
+          (yield* projectionStore.getThreadRecords(plainDetachedThread, ["providerSessions"]))
+            .providerSessions,
+          1,
+        );
+        const issuedCredentialId = `mcp-archive:${plainDetachedThread}`;
+        assert.strictEqual(
+          (yield* mcpSessions.read(plainDetachedThread))?.providerSessionId,
+          issuedCredentialId,
+        );
+
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`${plainDetachedThread}:plain-detach`),
+          threadId: plainDetachedThread,
+          worktreePath: "plain-detach-worktree",
+        });
+        yield* worker.drain();
+        // Production Orchestrator detach removes the projection session, completes ProviderSessionManager.detach
+        // (verified via unloadThread on the live manager), and preserves both the shared session runtime and MCP credential.
+        assert.lengthOf(
+          (yield* projectionStore.getThreadRecords(plainDetachedThread, ["providerSessions"]))
+            .providerSessions,
+          0,
+        );
+        assert.include(unloadedNativeThreadIds, "native-plain-detach-archive");
+        assert.isTrue(yield* sessionManager.isLive(plainSessionId));
+        assert.strictEqual(
+          (yield* mcpSessions.read(plainDetachedThread))?.providerSessionId,
+          issuedCredentialId,
+        );
+        assert.notInclude(revokedCredentials, issuedCredentialId);
+
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make(`${plainDetachedThread}:archive`),
+          threadId: plainDetachedThread,
+        });
+        yield* worker.drain();
+        assert.include(revokedCredentials, issuedCredentialId);
+        assert.isUndefined(yield* mcpSessions.read(plainDetachedThread));
+
+        // Case (b): provider session in "error" status must still queue detach + revoke MCP credential on archive.
+        yield* events.write({
+          events: [
+            {
+              id: EventId.make(`${errorSessionThread}:err-session`),
+              type: "provider-session.attached",
+              threadId: errorSessionThread,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: ProviderSessionId.make(`${errorSessionThread}:err-session`),
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                status: "error",
+                cwd: process.cwd(),
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: "Simulated crashed provider process",
+              },
+            },
+          ],
+        });
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("environment:mcp-archive-test"),
+          threadId: errorSessionThread,
+          providerSessionId: "cred-error-session-archive",
+          providerInstanceId: modelSelection.instanceId,
+          endpoint: "http://127.0.0.1/mcp",
+          authorizationHeader: "Bearer cred-error-session-archive",
+          browserToolsAvailable: false,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make(`${errorSessionThread}:archive`),
+          threadId: errorSessionThread,
+        });
+        const outboxTypes = yield* sql<{ readonly effect_type: string }>`
+          SELECT effect_type
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${errorSessionThread}
+          ORDER BY effect_id ASC
+        `;
+        assert.deepEqual(
+          outboxTypes.map((row) => row.effect_type),
+          ["provider-session.detach", "terminal.cleanup"],
+        );
+        yield* worker.drain();
+        assert.include(revokedCredentials, "cred-error-session-archive");
+        assert.isUndefined(yield* mcpSessions.read(errorSessionThread));
+      }).pipe(Effect.provide(testLayer));
+    }),
 );
