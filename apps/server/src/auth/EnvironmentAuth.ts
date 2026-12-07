@@ -2,6 +2,7 @@ import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
   AuthMcpClientAccess,
+  AuthMcpInjectScope,
   AuthOrchestrationOperateScope,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
@@ -57,6 +58,7 @@ import {
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { deriveAuthClientMetadata } from "./utils.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
@@ -102,6 +104,10 @@ export interface McpClientSession {
   readonly access: AuthMcpClientAccess;
   /** Another T3 Code environment's link, whose work here stays within it. */
   readonly peerLink: boolean;
+  /** Explicitly granted permission allowing loopback control-plane external MCP injection. */
+  readonly allowMcpInject?: boolean;
+  /** True only when the authenticated transport origin resolved to a loopback IP address. */
+  readonly isLoopbackRequest?: boolean;
   /** When a peer link's session ends unless it is used again; the linking side keeps this. */
   readonly linkExpiresAt?: DateTime.Utc;
 }
@@ -652,6 +658,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly label: string;
       readonly access: AuthMcpClientAccess;
       readonly peerLink: boolean;
+      readonly allowMcpInject?: boolean;
       readonly client: AuthClientMetadata;
       /**
        * `otherSessionRevocationCount` read before the sign-in was approved. The session is
@@ -1671,6 +1678,10 @@ export const make = Effect.gen(function* () {
               diagnostic: "Only MCP client sessions are accepted here.",
             });
           }
+          const requestIp = deriveAuthClientMetadata({ request }).ipAddress;
+          const isLoopbackRequest = requestIp !== undefined && isLocalLoopbackHost(requestIp);
+          const allowMcpInject =
+            session.peerLink !== true && session.scopes.includes(AuthMcpInjectScope);
           const client = {
             sessionId: session.sessionId,
             label: session.client.label ?? "MCP client",
@@ -1678,6 +1689,8 @@ export const make = Effect.gen(function* () {
               ? (session.runtimeModeCeiling ?? "approval-required")
               : "read-only",
             peerLink: session.peerLink === true,
+            allowMcpInject,
+            isLoopbackRequest,
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
           return {
@@ -1709,11 +1722,16 @@ export const make = Effect.gen(function* () {
   });
 
   const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = (input) => {
+    const baseScopes = mcpClientScopes(input.access);
+    const scopes =
+      input.allowMcpInject === true && !input.peerLink && input.access !== "read-only"
+        ? [...baseScopes, AuthMcpInjectScope]
+        : baseScopes;
     const issue = sessions
       .issue({
         subject: MCP_CLIENT_SUBJECT,
         method: "bearer-access-token",
-        scopes: mcpClientScopes(input.access),
+        scopes,
         ttl: MCP_CLIENT_SESSION_TTL,
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
         peerLink: input.peerLink,

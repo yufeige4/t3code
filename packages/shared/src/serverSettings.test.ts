@@ -1094,4 +1094,26 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
         .speechPostProcessingModelSelection,
     ).toBeNull();
   });
+
+  it("replaces external MCP allowlist arrays wholesale including clearing to []", () => {
+    const populated = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      mcpInjectionAllowedOrigins: ["https://mcp.one.example", "https://mcp.two.example"],
+      mcpInjectionAllowedCommands: ["/usr/local/bin/mcp-a", "/usr/local/bin/mcp-b"],
+    });
+    expect(populated.mcpInjectionAllowedOrigins).toEqual([
+      "https://mcp.one.example",
+      "https://mcp.two.example",
+    ]);
+    expect(populated.mcpInjectionAllowedCommands).toEqual([
+      "/usr/local/bin/mcp-a",
+      "/usr/local/bin/mcp-b",
+    ]);
+
+    const cleared = applyServerSettingsPatch(populated, {
+      mcpInjectionAllowedOrigins: [],
+      mcpInjectionAllowedCommands: [],
+    });
+    expect(cleared.mcpInjectionAllowedOrigins).toEqual([]);
+    expect(cleared.mcpInjectionAllowedCommands).toEqual([]);
+  });
 });

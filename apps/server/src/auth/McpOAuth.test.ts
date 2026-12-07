@@ -4,6 +4,7 @@ import {
   AuthMcpClientAccess,
   AuthStandardClientScopes,
   type AuthCreatePairingCredentialInput,
+  EnvironmentId,
   type EnvironmentCloudLinkStateResult,
   EnvironmentHttpApi,
   MCP_PEER_LINK_SOFTWARE_ID,
@@ -31,6 +32,7 @@ import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpOAuth from "./McpOAuth.ts";
 import * as McpOAuthHttp from "./mcpOAuthHttp.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -405,7 +407,11 @@ it.live("signs in with a pairing code and issues a token only /mcp accepts", () 
             at("/mcp", { headers: { authorization: `${scheme} ${token.access_token}` } }),
           ),
         );
-        expect(client).toMatchObject({ label: "Claude Code", access: "auto" });
+        expect(client).toMatchObject({
+          label: "Claude Code",
+          access: "auto",
+          allowMcpInject: false,
+        });
       }
 
       const session = yield* handler(
@@ -970,3 +976,113 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.effect(
+  "grants mcp.inject only to loopback, non-linked, non-read-only sessions with explicit allowMcpInject",
+  () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const authenticator = yield* McpHttpServer.McpClientAuthenticator;
+      const clientMetadata = {
+        deviceType: "desktop" as const,
+        os: "Windows",
+        browser: "Chrome",
+        ipAddress: "127.0.0.1",
+      };
+      const req = (token: string, remoteAddress?: string, forwardedFor?: string) =>
+        ({
+          headers: {
+            authorization: `Bearer ${token}`,
+            ...(forwardedFor === undefined ? {} : { "x-forwarded-for": forwardedFor }),
+          },
+          source: remoteAddress === undefined ? {} : { remoteAddress },
+        }) as unknown as HttpServerRequest.HttpServerRequest;
+
+      const standard = yield* auth.issueMcpClientSession({
+        label: "PlainOAuth",
+        access: "full-access",
+        peerLink: false,
+        client: clientMetadata,
+      });
+      const standardClient = yield* auth.authenticateMcpClient(req(standard.token, "127.0.0.1"));
+      expect(standardClient.allowMcpInject).toBe(false);
+      const standardScope = yield* authenticator.authenticate(req(standard.token, "127.0.0.1"));
+      expect(standardScope?.capabilities.has("mcp.inject")).toBe(false);
+
+      const readOnlyInject = yield* auth.issueMcpClientSession({
+        label: "ReadOnlyClient",
+        access: "read-only",
+        peerLink: false,
+        allowMcpInject: true,
+        client: clientMetadata,
+      });
+      const readOnlyClient = yield* auth.authenticateMcpClient(
+        req(readOnlyInject.token, "127.0.0.1"),
+      );
+      expect(readOnlyClient.allowMcpInject).toBe(false);
+      const readOnlyScope = yield* authenticator.authenticate(
+        req(readOnlyInject.token, "127.0.0.1"),
+      );
+      expect(readOnlyScope?.capabilities.has("mcp.inject")).toBe(false);
+
+      const peerInject = yield* auth.issueMcpClientSession({
+        label: "PeerLinkClient",
+        access: "full-access",
+        peerLink: true,
+        allowMcpInject: true,
+        client: clientMetadata,
+      });
+      const peerClient = yield* auth.authenticateMcpClient(req(peerInject.token, "127.0.0.1"));
+      expect(peerClient.allowMcpInject).toBe(false);
+      const peerScope = yield* authenticator.authenticate(req(peerInject.token, "127.0.0.1"));
+      expect(peerScope?.capabilities.has("mcp.inject")).toBe(false);
+
+      const localInject = yield* auth.issueMcpClientSession({
+        label: "MySuperAgent",
+        access: "full-access",
+        peerLink: false,
+        allowMcpInject: true,
+        client: clientMetadata,
+      });
+      const localClient = yield* auth.authenticateMcpClient(req(localInject.token, "127.0.0.1"));
+      expect(localClient.allowMcpInject).toBe(true);
+      expect(localClient.isLoopbackRequest).toBe(true);
+
+      const ipv4Scope = yield* authenticator.authenticate(req(localInject.token, "127.0.0.1"));
+      expect(ipv4Scope?.capabilities.has("mcp.inject")).toBe(true);
+
+      const ipv6Scope = yield* authenticator.authenticate(req(localInject.token, "::1"));
+      expect(ipv6Scope?.capabilities.has("mcp.inject")).toBe(true);
+
+      const remoteForwarded = yield* authenticator.authenticate(
+        req(localInject.token, "203.0.113.10", "127.0.0.1"),
+      );
+      expect(remoteForwarded?.capabilities.has("mcp.inject")).toBe(false);
+
+      const loopbackProxyRemote = yield* authenticator.authenticate(
+        req(localInject.token, "127.0.0.1", "203.0.113.10"),
+      );
+      expect(loopbackProxyRemote?.capabilities.has("mcp.inject")).toBe(false);
+
+      const ipv4MappedScope = yield* authenticator.authenticate(
+        req(localInject.token, "::ffff:127.0.0.1"),
+      );
+      expect(ipv4MappedScope?.capabilities.has("mcp.inject")).toBe(true);
+
+      const missingSocket = yield* authenticator.authenticate(req(localInject.token, undefined));
+      expect(missingSocket?.capabilities.has("mcp.inject")).toBe(false);
+    }).pipe(
+      Effect.provide(
+        McpOAuth.layerMcpClientAuthenticator.pipe(
+          Layer.provideMerge(layerEnvironmentAuth),
+          Layer.provide(
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("env-mcp-oauth-test")),
+            }),
+          ),
+          Layer.provide(layerConfig),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);

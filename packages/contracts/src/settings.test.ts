@@ -17,6 +17,7 @@ import {
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -553,5 +554,27 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("external MCP injection allowlist settings", () => {
+  it("defaults allowlist arrays to empty when omitted from decoded ServerSettings", () => {
+    const decoded = decodeServerSettings({});
+    expect(decoded.mcpInjectionAllowedOrigins).toEqual([]);
+    expect(decoded.mcpInjectionAllowedCommands).toEqual([]);
+  });
+
+  it("requires both providers:manage and access:write when patching external MCP allowlists", () => {
+    expect(requiredScopesForServerSettingsPatch({})).toEqual(["settings:write"]);
+    expect(
+      requiredScopesForServerSettingsPatch({
+        mcpInjectionAllowedOrigins: ["https://mcp.remote.example"],
+      }),
+    ).toEqual(["providers:manage", "access:write"]);
+    expect(
+      requiredScopesForServerSettingsPatch({
+        mcpInjectionAllowedCommands: ["/usr/local/bin/my-mcp"],
+      }),
+    ).toEqual(["providers:manage", "access:write"]);
   });
 });

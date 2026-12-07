@@ -648,6 +648,12 @@ export const layerMcpClientAuthenticator = Layer.effect(
                     "orchestration",
                     "worktree",
                     "pull-requests",
+                    ...(!client.peerLink &&
+                    client.access !== "read-only" &&
+                    client.allowMcpInject === true &&
+                    client.isLoopbackRequest === true
+                      ? (["mcp.inject"] as const)
+                      : []),
                   ]),
                   issuedAt,
                 })),

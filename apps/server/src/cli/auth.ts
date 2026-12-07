@@ -1,8 +1,11 @@
 import {
   AuthAccessWriteScope,
+  AuthMcpClientAccess,
+  AuthMcpInjectScope,
   AuthRevokePairingLinkInput,
   AuthSessionId,
   AuthStandardClientScopes,
+  mcpClientScopes,
 } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -11,11 +14,13 @@ import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
+import * as CliError from "effect/cli/CliError";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 
 import {
   formatConnectDeviceList,
+  formatIssuedMcpClientSession,
   formatIssuedPairingCredential,
   formatIssuedSession,
   formatPairingCredentialList,
@@ -51,6 +56,7 @@ const runWithEnvironmentAuth = Effect.fn("auth.runWithEnvironmentAuth")(function
         Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
       ),
     ),
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
   );
 });
 
@@ -380,7 +386,89 @@ const sessionCommand = Command.make("session").pipe(
   Command.withSubcommands([sessionIssueCommand, sessionListCommand, sessionRevokeCommand]),
 );
 
+const mcpClientAccessFlag = Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
+  Flag.withDescription("Maximum runtime mode ceiling granted to the local MCP client."),
+  Flag.withDefault("full-access" as AuthMcpClientAccess),
+);
+
+const allowMcpInjectFlag = Flag.Boolean("allow-mcp-inject").pipe(
+  Flag.withDescription(
+    "Allow this loopback local control-plane MCP client to inject per-thread external mcpServers on t3_thread_launch.",
+  ),
+  Flag.withDefault(false),
+);
+
+const mcpClientIssueCommand = Command.make("issue", {
+  ...authLocationFlags,
+  access: mcpClientAccessFlag,
+  allowMcpInject: allowMcpInjectFlag,
+  label: labelFlag,
+  tokenOnly: tokenOnlyFlag,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Issue an MCP client bearer token for a local control-plane integration (supports explicit loopback mcp.inject opt-in).",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      if (flags.allowMcpInject && flags.access === "read-only") {
+        return yield* new CliError.UserError({
+          cause: "--allow-mcp-inject with --access read-only",
+          userMessage: "--allow-mcp-inject requires a writable --access mode (not read-only).",
+        });
+      }
+      const label = Option.getOrElse(flags.label, () => "local control-plane mcp client");
+      return yield* runWithEnvironmentAuth(
+        flags,
+        (environmentAuth) =>
+          Effect.gen(function* () {
+            const issued = yield* environmentAuth.issueMcpClientSession({
+              label,
+              access: flags.access,
+              peerLink: false,
+              allowMcpInject: flags.allowMcpInject,
+              client: { deviceType: "bot" },
+            });
+            const baseScopes = mcpClientScopes(flags.access);
+            const scopes = flags.allowMcpInject ? [...baseScopes, AuthMcpInjectScope] : baseScopes;
+            yield* Effect.logInfo("Issued local MCP client session via CLI.", {
+              sessionId: issued.sessionId,
+              access: flags.access,
+              allowMcpInject: flags.allowMcpInject,
+              label,
+            });
+            yield* Console.log(
+              formatIssuedMcpClientSession(
+                {
+                  sessionId: issued.sessionId,
+                  token: issued.token,
+                  access: flags.access,
+                  allowMcpInject: flags.allowMcpInject,
+                  scopes,
+                  label,
+                  expiresAt: issued.expiresAt,
+                },
+                {
+                  json: flags.json,
+                  tokenOnly: flags.tokenOnly,
+                },
+              ),
+            );
+          }),
+        {
+          quietLogs: flags.json || flags.tokenOnly,
+        },
+      );
+    }),
+  ),
+);
+
+const mcpClientCommand = Command.make("mcp-client").pipe(
+  Command.withDescription("Issue local MCP client credentials for trusted loopback integrations."),
+  Command.withSubcommands([mcpClientIssueCommand]),
+);
+
 export const authCommand = Command.make("auth").pipe(
   Command.withDescription("Manage the local auth control plane for headless deployments."),
-  Command.withSubcommands([pairingCommand, sessionCommand, connectDeviceCommand]),
+  Command.withSubcommands([pairingCommand, sessionCommand, mcpClientCommand, connectDeviceCommand]),
 );

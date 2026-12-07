@@ -3,6 +3,8 @@ import type {
   AuthClientSession,
   AuthConnectDevice,
   AuthConnectDeviceRequest,
+  AuthEnvironmentScope,
+  AuthMcpClientAccess,
   AuthPairingLink,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -144,6 +146,56 @@ export function formatIssuedSession(
       `Token: ${session.token}`,
       `Subject: ${session.subject}`,
       `Client: ${formatClientMetadata(session.client)}`,
+      `Expires at: ${toIsoString(session.expiresAt)}`,
+    ].join(newline) + newline
+  );
+}
+
+export interface IssuedMcpClientSessionView {
+  readonly sessionId: string;
+  readonly token: string;
+  readonly access: AuthMcpClientAccess;
+  readonly allowMcpInject: boolean;
+  readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly label: string;
+  readonly expiresAt: DateTime.DateTime;
+}
+
+export function formatIssuedMcpClientSession(
+  session: IssuedMcpClientSessionView,
+  options?: {
+    readonly json?: boolean;
+    readonly tokenOnly?: boolean;
+  },
+): string {
+  if (options?.tokenOnly) {
+    return `${session.token}${newline}`;
+  }
+
+  if (options?.json) {
+    return `${JSON.stringify(
+      {
+        sessionId: session.sessionId,
+        token: session.token,
+        access: session.access,
+        allowMcpInject: session.allowMcpInject,
+        scopes: session.scopes,
+        label: session.label,
+        expiresAt: toIsoString(session.expiresAt),
+      },
+      null,
+      2,
+    )}${newline}`;
+  }
+
+  return (
+    [
+      `Issued local MCP client bearer token ${session.sessionId}.`,
+      `Access: ${session.access}`,
+      `Allow MCP inject: ${session.allowMcpInject ? "yes" : "no"}`,
+      `Scopes: ${session.scopes.join(" ")}`,
+      `Label: ${session.label}`,
+      `Token: ${session.token}`,
       `Expires at: ${toIsoString(session.expiresAt)}`,
     ].join(newline) + newline
   );

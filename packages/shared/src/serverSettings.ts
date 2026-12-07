@@ -648,6 +648,12 @@ export function applyServerSettingsPatch(
     ...(patch.reviewGuideModelSelection !== undefined
       ? { reviewGuideModelSelection: patch.reviewGuideModelSelection }
       : {}),
+    ...(patch.mcpInjectionAllowedOrigins !== undefined
+      ? { mcpInjectionAllowedOrigins: [...patch.mcpInjectionAllowedOrigins] }
+      : {}),
+    ...(patch.mcpInjectionAllowedCommands !== undefined
+      ? { mcpInjectionAllowedCommands: [...patch.mcpInjectionAllowedCommands] }
+      : {}),
     ...(automaticGitFetchInterval !== undefined ? { automaticGitFetchInterval } : {}),
     ...(providerHealthRefreshInterval !== undefined ? { providerHealthRefreshInterval } : {}),
   };

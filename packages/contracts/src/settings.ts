@@ -1641,6 +1641,16 @@ export const ServerSettings = Schema.Struct({
 
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
+
+  /** Explicitly approved non-loopback HTTP(S) origins allowed for per-thread external MCP injection. */
+  mcpInjectionAllowedOrigins: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+
+  /** Explicitly approved normalized absolute executable paths allowed for external stdio MCP injection. */
+  mcpInjectionAllowedCommands: Schema.Array(TrimmedNonEmptyString).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2032,6 +2042,9 @@ export const ServerSettingsPatch = Schema.Struct({
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
+
+  mcpInjectionAllowedOrigins: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  mcpInjectionAllowedCommands: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2060,6 +2073,9 @@ export function requiredScopesForServerSettingsPatch(
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
     if (key === "requireConnectDeviceApproval" || key === "enablePreviewTunnel") {
+      changesAccess = true;
+    } else if (key === "mcpInjectionAllowedOrigins" || key === "mcpInjectionAllowedCommands") {
+      changesProviders = true;
       changesAccess = true;
     } else if (
       key === "providers" ||

@@ -129,4 +129,18 @@ describe("authorization grants", () => {
   ] as const)("sessionGrantsScope accepts $label", ({ session, scope, expected }) => {
     expect(sessionGrantsScope(session, scope)).toBe(expected);
   });
+
+  it("keeps mcp:inject excluded from standard client scopes and legacy parent expansion", () => {
+    expect(authScopeRequiredResponse("mcp:inject")).toEqual({
+      requiredScope: "orchestration:operate",
+      requiredPermission: "mcp:inject",
+    });
+    expect(
+      sessionGrantsScope(
+        { authenticated: true, scopes: ["orchestration:operate"], auth: {} },
+        "mcp:inject",
+      ),
+    ).toBe(false);
+    expect(AuthStandardClientScopes).not.toContain("mcp:inject");
+  });
 });
