@@ -4,6 +4,7 @@ import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
@@ -107,6 +108,7 @@ const layerTestFor = (
     | ProjectFaviconResolver.ProjectFaviconResolver
     | RepositoryIdentityResolver.RepositoryIdentityResolver
   >,
+  fileSystem = NodeFileSystem.layer,
 ) =>
   RuntimeLayer.layerProjectService.pipe(
     Layer.provideMerge(ProjectEnrichmentService.layer),
@@ -114,6 +116,7 @@ const layerTestFor = (
     Layer.provideMerge(projectMetadataLayer),
     Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provide(fileSystem),
     Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "project-service-test-" })),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Layer.provideMerge(layerEnrichmentCompletions),
@@ -740,7 +743,10 @@ it.layer(layerTest)("ProjectService", (it) => {
         })
         .pipe(Effect.provideService(HostProcess.Platform, "linux"));
       assert.equal(linux.title, "Linux");
-    }),
+    }).pipe(
+      // Opening a WSL UNC path from a real Windows filesystem can launch the WSL installer.
+      Effect.provide(layerTestFor(layerMetadata, FileSystem.layerNoop({})), { local: true }),
+    ),
   );
 
   it.effect("replays a workspace conflict after the workspace frees up", () =>
