@@ -56,6 +56,7 @@ import * as PullRequestHttp from "./pullRequest/http.ts";
 import * as PanelPluginHttp from "./panelPlugins/PanelPluginHttp.ts";
 import * as PanelPluginProxy from "./panelPlugins/PanelPluginProxy.ts";
 import * as PanelPluginRegistry from "./panelPlugins/PanelPluginRegistry.ts";
+import * as PanelPluginSupervisor from "./panelPlugins/PanelPluginSupervisor.ts";
 import * as SpeechModelStore from "./speech/SpeechModelStore.ts";
 import * as SpeechService from "./speech/SpeechService.ts";
 import * as CloudSpeech from "./speech/CloudSpeech.ts";
@@ -805,7 +806,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(layerTerminal, layerPreview, layerDevice)),
   Layer.provideMerge(layerPersistence),
   Layer.provideMerge(
-    Layer.mergeAll(Keybindings.layer, UsageLimitSources.layer, PanelPluginRegistry.layer),
+    Layer.mergeAll(
+      Keybindings.layer,
+      UsageLimitSources.layer,
+      PanelPluginRegistry.layer,
+      PanelPluginSupervisor.layer.pipe(Layer.provide(PanelPluginRegistry.layer)),
+    ),
   ),
   Layer.provideMerge(ProviderRegistry.layer),
   Layer.provideMerge(

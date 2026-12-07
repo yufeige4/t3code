@@ -87,6 +87,8 @@ export type PanelPluginEntry = typeof PanelPluginEntry.Type;
 /**
  * Raw manifest parsed from `panel.json` on disk (`~/.t3/panels/<id>/panel.json`,
  * `~/.t3code/panels/<id>/panel.json`, or `<workspace>/.t3/panels/<id>/panel.json`).
+ * Optional sibling `launch.json` tells the server how to start a proxy plugin's
+ * loopback process on boot; it is not part of this wire schema.
  */
 export const PanelPluginManifest = Schema.Struct({
   id: PanelPluginId,
