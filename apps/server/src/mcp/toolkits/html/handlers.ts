@@ -1,5 +1,7 @@
 import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import * as HtmlRender from "../../../htmlRender/HtmlRender.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -72,9 +74,32 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "html_render");
       const htmlRender = yield* HtmlRender.HtmlRender;
+      const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+      const sessionGuard = Option.isNone(mcpSessions)
+        ? {}
+        : yield* Effect.gen(function* () {
+            const activeSession = yield* mcpSessions.value.read(thread.threadId);
+            if (activeSession?.providerSessionId !== thread.providerSessionId) {
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Provider session is no longer active for this thread.",
+              });
+            }
+            const epoch = yield* mcpSessions.value.toolResultEpoch(thread.threadId);
+            return {
+              providerSessionId: thread.providerSessionId,
+              epoch,
+            };
+          });
       const source = yield* pageSource(input);
       const reference = yield* htmlRender
-        .publish({ ...source, threadId: thread.threadId, title: input.title, height: input.height })
+        .publish({
+          ...source,
+          threadId: thread.threadId,
+          ...sessionGuard,
+          title: input.title,
+          height: input.height,
+        })
         .pipe(Effect.mapError(toFailure));
       return {
         htmlRender: reference,
