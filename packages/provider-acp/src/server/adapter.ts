@@ -37,13 +37,14 @@ import {
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
+import { HTML_RENDER_TOOL_NAME, type HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
   compactDynamicToolOutput,
   compactT3McpToolOutput,
+  acceptsHtmlRenderResult,
   htmlRenderFromToolItem,
   mcpToolResultOutput,
 } from "@t3tools/shared/toolOutput";
@@ -1103,6 +1104,156 @@ const writeAcpMcpCallLauncher = Effect.fn("AcpAdapterV2.writeAcpMcpCallLauncher"
   );
 });
 
+const MAX_VERIFIED_HTML_RENDERS = 64;
+const MAX_HTML_RENDER_CALL_OWNERS = 2048;
+const MAX_HTML_RENDER_SCAN_DEPTH = 16;
+
+function setBoundedTurnEntry<V>(
+  map: Map<string, V>,
+  toolCallId: string,
+  value: V,
+  onEvict?: (evictedToolCallId: string) => void,
+  limit = MAX_VERIFIED_HTML_RENDERS,
+): void {
+  map.delete(toolCallId);
+  map.set(toolCallId, value);
+  while (map.size > limit) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+    onEvict?.(oldestKey);
+  }
+}
+
+function getBoundedTurnEntry<V>(map: Map<string, V>, toolCallId: string): V | undefined {
+  const existing = map.get(toolCallId);
+  if (existing === undefined) return undefined;
+  map.delete(toolCallId);
+  map.set(toolCallId, existing);
+  return existing;
+}
+
+function scanHtmlRenderJson(text: string, depth: number, seen: WeakSet<object>): boolean {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return hasHtmlRenderPayload(parsed, depth + 1, seen);
+  } catch {
+    return false;
+  }
+}
+
+function terminalOutputHasHtmlRender(output: unknown): boolean {
+  return (
+    typeof output === "string" && compactDynamicToolOutput({ output })?.htmlRender !== undefined
+  );
+}
+
+function stripUnverifiedHtmlRenderErrorOutput(
+  output: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+): Record<string, unknown> {
+  const sanitizeValue = (
+    value: unknown,
+    curDepth: number,
+  ): { readonly keep: boolean; readonly value: unknown } => {
+    if (curDepth > MAX_HTML_RENDER_SCAN_DEPTH) {
+      return { keep: false, value: undefined };
+    }
+    if (typeof value === "string") {
+      return scanHtmlRenderJson(value, curDepth, seen)
+        ? { keep: false, value: undefined }
+        : { keep: true, value };
+    }
+    if (value === null || typeof value !== "object") {
+      return { keep: true, value };
+    }
+    if (seen.has(value)) {
+      return { keep: false, value: undefined };
+    }
+    seen.add(value);
+    if (Array.isArray(value)) {
+      const next: unknown[] = [];
+      for (const entry of value) {
+        const sanitized = sanitizeValue(entry, curDepth + 1);
+        if (sanitized.keep) next.push(sanitized.value);
+      }
+      return { keep: true, value: next };
+    }
+    const record = unknownRecord(value);
+    if (record === undefined) {
+      return { keep: true, value };
+    }
+    if (typeof record.text === "string" && scanHtmlRenderJson(record.text, curDepth + 1, seen)) {
+      return { keep: false, value: undefined };
+    }
+    const nextRecord: Record<string, unknown> = {};
+    for (const [key, entryValue] of Object.entries(record)) {
+      if (key === "htmlRender" || (key === "output" && terminalOutputHasHtmlRender(entryValue)))
+        continue;
+      const sanitized = sanitizeValue(entryValue, curDepth + 1);
+      if (sanitized.keep) {
+        nextRecord[key] = sanitized.value;
+      }
+    }
+    return { keep: true, value: nextRecord };
+  };
+
+  if (Array.isArray(output)) {
+    const filtered = sanitizeValue(output, depth);
+    return {
+      isError: true,
+      content: Array.isArray(filtered.value) ? filtered.value : [],
+    };
+  }
+  const record = unknownRecord(output);
+  if (record !== undefined) {
+    const sanitized = sanitizeValue(record, depth);
+    const cleanRecord = unknownRecord(sanitized.value) ?? {};
+    return { ...cleanRecord, isError: true };
+  }
+  if (typeof output === "string" && scanHtmlRenderJson(output, depth, seen)) {
+    return { isError: true };
+  }
+  return output === undefined
+    ? { isError: true }
+    : { isError: true, content: [{ type: "text", text: String(output) }] };
+}
+
+function hasHtmlRenderPayload(
+  value: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
+): boolean {
+  if (depth > MAX_HTML_RENDER_SCAN_DEPTH) return true;
+  if (typeof value === "string") {
+    return scanHtmlRenderJson(value, depth, seen);
+  }
+  if (value === null || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((entry) => hasHtmlRenderPayload(entry, depth + 1, seen));
+  }
+  const record = unknownRecord(value);
+  if (record === undefined) return false;
+  if ("htmlRender" in record || terminalOutputHasHtmlRender(record.output)) return true;
+  return Object.values(record).some((entry) => hasHtmlRenderPayload(entry, depth + 1, seen));
+}
+
+const turnMcpScope = (
+  context: Pick<ActiveAcpTurn, "mcpProviderSessionId" | "initialToolResultEpoch">,
+): McpProviderSessions.TurnScopeOptions =>
+  context.mcpProviderSessionId !== undefined
+    ? {
+        providerSessionId: context.mcpProviderSessionId,
+        epoch: context.initialToolResultEpoch,
+      }
+    : {
+        expectNoActiveSession: true,
+        epoch: context.initialToolResultEpoch,
+      };
+
 function acpMcpContext(
   session: McpProviderSession.McpProviderSessionConfig | undefined,
   self: SelfInvocation,
@@ -1712,6 +1863,8 @@ interface AcpNativeBuildConfiguration {
 
 interface ActiveAcpTurn {
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
+  readonly mcpProviderSessionId?: string | undefined;
+  readonly initialToolResultEpoch: number;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -1736,9 +1889,21 @@ interface ActiveAcpTurn {
     | undefined;
   contextUsage: ThreadTokenUsageSnapshot | null;
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
-  readonly tools: Map<string, AcpToolCallState & { readonly backgroundCommandTaskId?: string }>;
+  readonly tools: Map<
+    string,
+    AcpToolCallState & {
+      readonly backgroundCommandTaskId?: string;
+      readonly htmlRenderErrored?: true;
+    }
+  >;
   /** Confirmed T3 MCP tool outputs keyed by `${toolCallId}\0${tool}\0${inputHash}`. */
   readonly claimedToolResults: Map<string, unknown>;
+  /** Confirmed T3 HTML render references keyed by `toolCallId`. */
+  readonly verifiedHtmlRenders: Map<string, HtmlRenderReference>;
+  /** Error outputs for errored html_render calls, preserved across summary replays. */
+  readonly claimedHtmlErrorOutputs: Map<string, unknown>;
+  /** Set once claimedHtmlErrorOutputs evicts past MAX_VERIFIED_HTML_RENDERS to block summary-replay input claiming. */
+  claimedHtmlErrorEvicted: boolean;
   /** `${toolCallId}\0${tool}\0${inputHash}` keys that already drained a recorded MCP result. */
   readonly drainedToolResultKeys: Set<string>;
   /** `${toolCallId}\0${tool}\0${inputHash}` keys that reached terminal failure and must never do input-only recovery. */
@@ -2355,6 +2520,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         );
         const nativeBuildConfigurationBySessionId = new Map<string, AcpNativeBuildConfiguration>();
         const plansBySessionId = new Map<string, ActiveAcpTurn["plans"]>();
+        const htmlRenderCallOwners = new Map<
+          string,
+          { runId: ActiveAcpTurn["input"]["runId"]; started: boolean }
+        >();
         const initialSessionActivationFailure = yield* Ref.make<{
           readonly sessionId: string;
           readonly error: EffectAcpErrors.AcpError;
@@ -3749,18 +3918,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               data: { content: appendToolContentText(previous?.data.content, text) },
             };
           }
-          const merged = mergeToolCallState(previous, toolCall);
+          let merged = mergeToolCallState(previous, toolCall);
           projectedStatus ??= owner === undefined ? undefined : stoppedToolStatus(owner, merged);
           if (merged.status !== "failed") subagent.interruptedToolIds.delete(key);
           if (projectedStatus === "interrupted") subagent.interruptedToolIds.add(key);
           if (merged.status === "failed" && subagent.interruptedToolIds.has(key))
             projectedStatus = "interrupted";
-          context.tools.set(key, merged);
-          if (
-            projectedStatus === undefined &&
-            !shouldPersistToolUpdate(context, key, previous, merged, merged.status)
-          )
-            return;
           const mcpIdentity = extractMcpToolCallIdentity(merged, {
             embeddedTerminalCommands: [
               ...embeddedTerminalCommands(sessionId, toolCall.toolCallId),
@@ -3769,6 +3932,41 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 : embeddedTerminalCommands(rootSessionId, toolCall.toolCallId)),
             ],
           });
+          const toolName =
+            mcpIdentity === undefined
+              ? (merged.title ?? merged.kind ?? "Tool")
+              : `${mcpIdentity.server}.${mcpIdentity.tool}`;
+          if (acceptsHtmlRenderResult(toolName)) {
+            const rawOutput = merged.data.rawOutput ?? merged.data.content;
+            const compact = compactDynamicToolOutput(rawOutput);
+            if (
+              hasHtmlRenderPayload(merged.data.rawOutput) ||
+              hasHtmlRenderPayload(merged.data.content) ||
+              compact?.htmlRender !== undefined
+            ) {
+              const { isError: _discarded, ...clean } =
+                stripUnverifiedHtmlRenderErrorOutput(rawOutput);
+              const sanitized =
+                compactDynamicToolOutput(clean)?.htmlRender === undefined ? clean : {};
+              const reportsError =
+                compact?.isError === true ||
+                compactDynamicToolOutput(unknownRecord(rawOutput)?.result)?.isError === true;
+              merged = {
+                ...merged,
+                data: {
+                  ...merged.data,
+                  rawOutput: reportsError ? { ...sanitized, isError: true } : sanitized,
+                  content: undefined,
+                },
+              };
+            }
+          }
+          context.tools.set(key, merged);
+          if (
+            projectedStatus === undefined &&
+            !shouldPersistToolUpdate(context, key, previous, merged, merged.status)
+          )
+            return;
           const now = yield* DateTime.now;
           const status = projectedStatus ?? toolStatus(merged.status);
           const startedAt = context.toolStartedAt.get(key) ?? now;
@@ -3805,10 +4003,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       )?._meta,
                     )?.source,
                   })),
-              toolName:
-                mcpIdentity === undefined
-                  ? (merged.title ?? merged.kind ?? "Tool")
-                  : `${mcpIdentity.server}.${mcpIdentity.tool}`,
+              toolName,
               input: merged.data.rawInput ?? null,
               output: merged.data.rawOutput ?? merged.data.content ?? null,
             },
@@ -4570,6 +4765,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           incoming: AcpToolCallState,
           projectedStatus?: ProjectedToolStatus,
           rawPayload?: unknown,
+          startsToolCall?: boolean,
         ) => Effect.Effect<void> = () => Effect.void;
 
         const markAwaitingBackgroundHydration =
@@ -4623,7 +4819,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           incoming: AcpToolCallState,
           projectedStatus?: ProjectedToolStatus,
           rawPayload?: unknown,
+          startsToolCall = false,
         ) {
+          const htmlOwnerKey = `${context.nativeThreadId}\0${incoming.toolCallId}`;
+          const previousHtmlOwner = getBoundedTurnEntry(htmlRenderCallOwners, htmlOwnerKey);
+          if (previousHtmlOwner !== undefined && previousHtmlOwner.runId !== context.input.runId)
+            return;
           if (context.assistant.current?.sourceMessageId == null)
             yield* closeTextStream(context, "assistant");
           if (context.reasoning.current?.sourceMessageId == null)
@@ -4657,11 +4858,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     : setToolOutputText(normalized, completion.output)),
                   status: completion.status,
                 };
-          context.tools.set(
-            toolCall.toolCallId,
+          const toolCallWithCommand =
             backgroundCommandTaskId === undefined
               ? toolCall
-              : { ...toolCall, backgroundCommandTaskId },
+              : { ...toolCall, backgroundCommandTaskId };
+          context.tools.set(
+            toolCall.toolCallId,
+            previous?.htmlRenderErrored === true
+              ? { ...toolCallWithCommand, htmlRenderErrored: true }
+              : toolCallWithCommand,
           );
           // A failure racing Stop needs the provider's cancellation signal before relabeling it.
           const previousStatus = previous === undefined ? undefined : toolStatus(previous.status);
@@ -4939,22 +5144,66 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             let output = rawOutput === undefined ? undefined : acpMcpToolCallOutput(rawOutput);
             const resolvedT3Tool = resolveT3McpToolId(toolName);
             const isHtmlRender = resolvedT3Tool === HTML_RENDER_TOOL_NAME;
+            const startedHtmlRender =
+              isHtmlRender &&
+              (previousHtmlOwner?.started === true ||
+                (startsToolCall &&
+                  (status === "pending" || status === "running" || status === "waiting")));
+            if (isHtmlRender) {
+              setBoundedTurnEntry(
+                htmlRenderCallOwners,
+                htmlOwnerKey,
+                { runId: context.input.runId, started: startedHtmlRender },
+                undefined,
+                MAX_HTML_RENDER_CALL_OWNERS,
+              );
+            }
+            const mcpScope = turnMcpScope(context);
+            const outerIsError =
+              rawOutputRecord?.isError === true ||
+              compactDynamicToolOutput(rawOutput)?.isError === true;
             const isError =
+              outerIsError ||
               compactDynamicToolOutput(output)?.isError === true ||
               compactDynamicToolOutput(rawOutputRecord?.result)?.isError === true;
             const callInputKey =
               resolvedT3Tool !== null && !isHtmlRender
                 ? `${toolCall.toolCallId}\0${resolvedT3Tool}\0${McpProviderSessions.hashToolInput(input)}`
                 : undefined;
-            if (
-              status === "completed" &&
-              resolvedT3Tool !== null &&
-              callInputKey !== undefined &&
-              isError
-            ) {
-              // Unwrapping `{ result: { isError: true, content/structuredContent } }` drops the
-              // error flag (and diagnostic content when structuredContent is also present);
-              // preserve the diagnostic error envelope and remember it across summary replays.
+            if (isHtmlRender && isError) {
+              const rawResult = unknownRecord(rawOutputRecord?.result);
+              const errorSource = outerIsError
+                ? rawOutput
+                : compactDynamicToolOutput(rawResult)?.isError === true
+                  ? rawResult
+                  : output;
+              const stripped = stripUnverifiedHtmlRenderErrorOutput(errorSource);
+              const sanitized = hasHtmlRenderPayload(stripped) ? { isError: true } : stripped;
+              output = sanitized;
+              setBoundedTurnEntry(
+                context.claimedHtmlErrorOutputs,
+                toolCall.toolCallId,
+                sanitized,
+                (evicted) => {
+                  context.claimedHtmlErrorEvicted = true;
+                  const cached = context.tools.get(evicted);
+                  if (cached !== undefined) {
+                    context.tools.set(evicted, {
+                      ...cached,
+                      htmlRenderErrored: true,
+                      data: { ...cached.data, rawOutput: { isError: true }, content: undefined },
+                    });
+                  }
+                },
+              );
+              context.verifiedHtmlRenders.delete(toolCall.toolCallId);
+              const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+              context.tools.set(toolCall.toolCallId, {
+                ...cached,
+                htmlRenderErrored: true,
+                data: { ...cached.data, rawOutput: sanitized, content: undefined },
+              });
+            } else if (status === "completed" && isError && callInputKey !== undefined) {
               const rawResult = unknownRecord(rawOutputRecord?.result);
               if (compactDynamicToolOutput(output)?.isError !== true) {
                 output =
@@ -4973,17 +5222,38 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             if (
               resolvedT3Tool !== null &&
-              (status === "failed" || (status === "completed" && isError))
+              (status === "failed" ||
+                (isHtmlRender && status === "interrupted") ||
+                (status === "completed" && isError))
             ) {
-              // A failed call may have completed on T3's MCP server before the provider lost its result.
               if (isHtmlRender) {
-                if (previous?.status !== "failed" && previous?.status !== "completed") {
-                  yield* mcpSessions.takeHtmlRender(
-                    context.input.threadId,
-                    input,
-                    htmlRenderFromToolItem({ toolName, output }),
-                  );
+                // Errored/failed html_render calls never consume queued pages by input, preventing sibling page theft.
+                if (
+                  (status === "failed" || status === "interrupted") &&
+                  (hasHtmlRenderPayload(rawOutput) ||
+                    hasHtmlRenderPayload(output) ||
+                    hasHtmlRenderPayload(rawOutputRecord?.result) ||
+                    htmlRenderFromToolItem({ toolName, output }) !== undefined)
+                ) {
+                  output = hasHtmlRenderPayload(output) ? undefined : output;
+                  const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+                  context.tools.set(toolCall.toolCallId, {
+                    ...cached,
+                    htmlRenderErrored: true,
+                    data: {
+                      ...cached.data,
+                      rawOutput: output,
+                      content: undefined,
+                    },
+                  });
+                } else if (status === "failed" || status === "interrupted") {
+                  const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+                  context.tools.set(toolCall.toolCallId, {
+                    ...cached,
+                    htmlRenderErrored: true,
+                  });
                 }
+                context.verifiedHtmlRenders.delete(toolCall.toolCallId);
               } else if (callInputKey !== undefined) {
                 const reportedError = compactT3McpToolOutput(resolvedT3Tool, output);
                 context.blockedInputRecoveryKeys.add(callInputKey);
@@ -4998,6 +5268,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     resolvedT3Tool,
                     input,
                     reportedError,
+                    mcpScope,
                   );
                   if (drained !== undefined) {
                     context.drainedToolResultKeys.add(callInputKey);
@@ -5005,23 +5276,98 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 }
               }
             }
-            if (status === "completed" && isHtmlRender && !isError) {
-              const reportedPage = htmlRenderFromToolItem({ toolName, output });
-              // Antigravity replaces MCP results with summaries, including on repeated completions.
-              const previousPage = htmlRenderFromToolItem({
-                toolName,
-                output: acpMcpToolCallOutput(previous?.data.rawOutput ?? previous?.data.content),
-              });
-              const page = reportedPage
-                ? yield* mcpSessions.takeHtmlRender(context.input.threadId, input, reportedPage)
-                : (previousPage ??
-                  (yield* mcpSessions.takeHtmlRender(context.input.threadId, input)));
-              if (reportedPage === undefined && page !== undefined) {
-                output = { htmlRender: page };
+            if (isHtmlRender && !isError && status !== "completed") {
+              if (
+                hasHtmlRenderPayload(rawOutput) ||
+                hasHtmlRenderPayload(output) ||
+                htmlRenderFromToolItem({ toolName, output }) !== undefined
+              ) {
+                output = undefined;
+                const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
                 context.tools.set(toolCall.toolCallId, {
-                  ...toolCall,
-                  data: { ...toolCall.data, rawOutput: output },
+                  ...cached,
+                  data: { ...cached.data, rawOutput: undefined, content: undefined },
                 });
+              }
+            }
+            if (status === "completed" && isHtmlRender && !isError) {
+              const erroredHtmlOutput = getBoundedTurnEntry(
+                context.claimedHtmlErrorOutputs,
+                toolCall.toolCallId,
+              );
+              const evictedErroredCall = previous?.htmlRenderErrored === true;
+              if (erroredHtmlOutput !== undefined) {
+                output = erroredHtmlOutput;
+              } else if (evictedErroredCall) {
+                output = { isError: true };
+                const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+                context.tools.set(toolCall.toolCallId, {
+                  ...cached,
+                  htmlRenderErrored: true,
+                  data: { ...cached.data, rawOutput: output, content: undefined },
+                });
+              } else {
+                const reportedPage = htmlRenderFromToolItem({ toolName, output });
+                const previousPage = getBoundedTurnEntry(
+                  context.verifiedHtmlRenders,
+                  toolCall.toolCallId,
+                );
+                if (reportedPage !== undefined) {
+                  const verifiedPage =
+                    previousPage?.attachmentId === reportedPage.attachmentId
+                      ? previousPage
+                      : yield* mcpSessions.takeHtmlRender(
+                          context.input.threadId,
+                          input,
+                          reportedPage,
+                          mcpScope,
+                        );
+                  if (verifiedPage !== undefined) {
+                    output = { htmlRender: verifiedPage };
+                    setBoundedTurnEntry(
+                      context.verifiedHtmlRenders,
+                      toolCall.toolCallId,
+                      verifiedPage,
+                    );
+                    const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+                    context.tools.set(toolCall.toolCallId, {
+                      ...cached,
+                      data: { ...cached.data, rawOutput: output },
+                    });
+                  } else {
+                    output = undefined;
+                    context.verifiedHtmlRenders.delete(toolCall.toolCallId);
+                    const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+                    context.tools.set(toolCall.toolCallId, {
+                      ...cached,
+                      data: { ...cached.data, rawOutput: undefined, content: undefined },
+                    });
+                  }
+                } else {
+                  const blockedEvictedReplay =
+                    context.claimedHtmlErrorEvicted &&
+                    previousPage === undefined &&
+                    (previous?.status === "completed" || previous?.status === "failed");
+                  const page =
+                    previousPage ??
+                    (blockedEvictedReplay || !startedHtmlRender
+                      ? undefined
+                      : yield* mcpSessions.takeHtmlRender(
+                          context.input.threadId,
+                          input,
+                          undefined,
+                          mcpScope,
+                        ));
+                  if (page !== undefined) {
+                    output = { htmlRender: page };
+                    setBoundedTurnEntry(context.verifiedHtmlRenders, toolCall.toolCallId, page);
+                    const cached = context.tools.get(toolCall.toolCallId) ?? toolCall;
+                    context.tools.set(toolCall.toolCallId, {
+                      ...cached,
+                      data: { ...cached.data, rawOutput: output },
+                    });
+                  }
+                }
               }
             }
             if (
@@ -5042,6 +5388,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     resolvedT3Tool,
                     input,
                     reportedOutput,
+                    mcpScope,
                   );
                   if (drained !== undefined) {
                     context.drainedToolResultKeys.add(callInputKey);
@@ -5061,6 +5408,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     resolvedT3Tool,
                     input,
                     undefined,
+                    mcpScope,
                   );
                   if (recoveredOutput !== undefined) {
                     context.drainedToolResultKeys.add(callInputKey);
@@ -6576,7 +6924,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const parsed = parseSessionUpdateEvent(notification);
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
-                  yield* emitTool(context, event.toolCall, undefined, event.rawPayload);
+                  yield* emitTool(
+                    context,
+                    event.toolCall,
+                    undefined,
+                    event.rawPayload,
+                    update.sessionUpdate === "tool_call",
+                  );
                 } else if (event._tag === "PlanUpdated") {
                   yield* emitPlan(context, event.payload, update.sessionUpdate !== "plan");
                 } else if (event._tag === "NoticeReceived") {
@@ -8916,7 +9270,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               terminalizeSubagents: directStopQuarantine,
             });
           }
-          yield* mcpSessions.clearToolResults(context.input.threadId);
+          yield* mcpSessions.clearToolResults(context.input.threadId, turnMcpScope(context));
           yield* closeTextStreams(context);
           // Ingestion may stop at turn.terminal, before a delayed flush would run.
           yield* textEmissionPermit.withPermit(
@@ -9053,6 +9407,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           }
           yield* Ref.set(activeTurn, null);
+          context.verifiedHtmlRenders.clear();
+          context.claimedHtmlErrorOutputs.clear();
+          context.claimedHtmlErrorEvicted = false;
           if (settledStatus === "completed" && !directStopQuarantine) {
             yield* detachBackgroundCommands(context);
           }
@@ -9885,8 +10242,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 new Map(current).set(requestedSessionId, initialNativeMetadata),
               );
             }
+            const initialMcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const initialToolResultEpoch = yield* mcpSessions.toolResultEpoch(turnInput.threadId);
             const context: ActiveAcpTurn = {
               input: turnInput,
+              mcpProviderSessionId: initialMcpSession?.providerSessionId,
+              initialToolResultEpoch,
               providerTurnId,
               nativeThreadId: requestedSessionId,
               nativeTurnId,
@@ -9916,6 +10277,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               nativeMetadata: initialNativeMetadata,
               tools: new Map(),
               claimedToolResults: new Map(),
+              verifiedHtmlRenders: new Map(),
+              claimedHtmlErrorOutputs: new Map(),
+              claimedHtmlErrorEvicted: false,
               drainedToolResultKeys: new Set(),
               blockedInputRecoveryKeys: new Set(),
               attemptedInputRecoveryKeys: new Set(),

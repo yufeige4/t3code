@@ -2,15 +2,16 @@ import type { AgentMessage, InteractionUpdate, RunResult, SteerAckOutcome } from
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
@@ -135,6 +136,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const agentScope = yield* AgentScope;
     const hostEnvironment = yield* HostProcess.Environment;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const runnerContext = yield* Effect.context<never>();
     const activeCleanups = new Set<Effect.Effect<void>>();
 
@@ -178,8 +181,12 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           ELECTRON_RUN_AS_NODE: "1",
         };
         applyCursorRipgrepEnv(env, {
-          ripgrepPath: resolveCursorRipgrepPath({ platform, arch: architecture }),
-          pathDelimiter: NodePath.delimiter,
+          ripgrepPath: yield* resolveCursorRipgrepPath({ platform, arch: architecture }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
+          pathDelimiter: platform === "win32" ? ";" : ":",
+          dirname: path.dirname,
         });
         const wrapped = yield* agentScope.wrap({
           command: launch.command,

@@ -42,6 +42,7 @@ import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { deriveBlockedOnThreadWait } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -4291,6 +4292,68 @@ describe("AcpAdapterV2", () => {
                     },
                     {
                       sessionUpdate: "tool_call",
+                      toolCallId: "child-html",
+                      title: "Render child result",
+                      status: "completed",
+                      rawInput: { server: "t3-code", tool: "html_render", html: "<p>fixture</p>" },
+                      rawOutput: {
+                        result: {
+                          structuredContent: {
+                            htmlRender: {
+                              attachmentId: "att-unverified-child",
+                              title: "Child fixture",
+                              height: 120,
+                            },
+                          },
+                          content: [{ type: "text", text: "Child render diagnostics" }],
+                        },
+                      },
+                      _meta: {
+                        is_mcp_tool_call: true,
+                        "cognition.ai/subagent_context": { parentAgentId: "child-a" },
+                      },
+                    },
+                    {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "child-document-output",
+                      title: "execute",
+                      status: "completed",
+                      rawOutput: {
+                        htmlRender: {
+                          attachmentId: "att-child-document",
+                          title: "Document",
+                          height: 120,
+                        },
+                        reason: "Document prepared",
+                      },
+                      _meta: { "cognition.ai/subagent_context": { parentAgentId: "child-a" } },
+                    },
+                    {
+                      sessionUpdate: "tool_call",
+                      toolCallId: "child-terminal-output",
+                      title: "Render child result",
+                      status: "completed",
+                      rawInput: { server: "t3-code", tool: "html_render" },
+                      rawOutput: {
+                        isError: true,
+                        reason: "Child rendering failed",
+                        output:
+                          "Completed\nCommand output:\n" +
+                          JSON.stringify({
+                            htmlRender: {
+                              attachmentId: "att-child-terminal",
+                              title: "Child fixture",
+                              height: 120,
+                            },
+                          }),
+                      },
+                      _meta: {
+                        is_mcp_tool_call: true,
+                        "cognition.ai/subagent_context": { parentAgentId: "child-a" },
+                      },
+                    },
+                    {
+                      sessionUpdate: "tool_call",
                       toolCallId: "child-weather",
                       title: "Check weather",
                       status: "completed",
@@ -4468,6 +4531,30 @@ describe("AcpAdapterV2", () => {
             item.toolName === "t3-code.task_status",
         ),
       );
+      const childHtml = items.find(
+        (item) =>
+          item.threadId === task?.childThreadId &&
+          item.type === "dynamic_tool" &&
+          item.toolName === "t3-code.html_render" &&
+          JSON.stringify(item.output).includes("Child render diagnostics"),
+      );
+      assert.isDefined(childHtml);
+      assert.notInclude(JSON.stringify(childHtml), "att-unverified-child");
+      assert.include(JSON.stringify(childHtml), "Child render diagnostics");
+      for (const [diagnostic, attachmentId] of [
+        ["Document prepared", "att-child-document"],
+        ["Child rendering failed", "att-child-terminal"],
+      ]) {
+        const childResult = items.find(
+          (item) =>
+            item.threadId === task?.childThreadId &&
+            item.type === "dynamic_tool" &&
+            JSON.stringify(item.output).includes(diagnostic!),
+        );
+        if (childResult?.type !== "dynamic_tool") throw new Error("Missing child tool result");
+        assert.isFalse(JSON.stringify(childResult).includes(attachmentId!));
+        assert.isUndefined(htmlRenderFromToolItem(childResult));
+      }
       const childMcp = items.find(
         (item) =>
           item.threadId === task?.childThreadId &&

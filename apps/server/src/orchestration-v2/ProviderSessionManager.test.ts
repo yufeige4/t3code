@@ -140,6 +140,8 @@ const layerFlakyReleaseEventSink = (flaky: FlakyReleaseWrites) =>
 const layerPausingAttachEventSink = (pause: {
   readonly armed: Ref.Ref<boolean>;
   readonly paused: Deferred.Deferred<void>;
+  readonly resume?: Deferred.Deferred<void>;
+  readonly fail?: boolean;
 }) =>
   Layer.effect(
     EventSink.EventSinkV2,
@@ -152,7 +154,10 @@ const layerPausingAttachEventSink = (pause: {
             const attach = input.events.some((event) => event.type === "provider-session.attached");
             if (attach && (yield* Ref.getAndSet(pause.armed, false))) {
               yield* Deferred.succeed(pause.paused, undefined);
-              return yield* Effect.never;
+              if (pause.resume === undefined) return yield* Effect.never;
+              yield* Deferred.await(pause.resume);
+              if (pause.fail === true)
+                return yield* Effect.die(new Error("simulated attach failure"));
             }
             return yield* delegate.write(input);
           }),
@@ -2886,6 +2891,65 @@ it.effect("ProviderSessionManagerV2 fails browser access closed for a missing pr
     });
     assert.isDefined(captured);
     assert.equal(captured?.browserToolsAvailable, false);
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 publishes initial opens only after attach persists", () =>
+  Effect.gen(function* () {
+    for (const outcome of ["success", "failure", "interrupted"] as const) {
+      const state = yield* Ref.make(emptyState);
+      const armed = yield* Ref.make(true);
+      const paused = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const events = yield* EventSink.EventSinkV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const threadId = ThreadId.make(`thread-open-publication-${outcome}`);
+        const sessionId = yield* ids.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const now = yield* DateTime.now;
+        yield* events.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator: ids, threadId, now })],
+        });
+        const open = yield* manager
+          .open({ threadId, providerSessionId: sessionId, modelSelection, runtimePolicy })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(paused);
+        assert.isFalse(yield* manager.isLive(sessionId));
+        assert.isTrue(Option.isNone(yield* manager.get(sessionId)));
+        if (outcome === "interrupted") {
+          yield* Fiber.interrupt(open);
+        } else {
+          yield* Deferred.succeed(resume, undefined);
+        }
+        const result = yield* Fiber.await(open);
+        if (outcome === "success") {
+          assert.isTrue(Exit.isSuccess(result));
+          assert.isTrue(yield* manager.isLive(sessionId));
+          assert.isTrue(Option.isSome(yield* manager.get(sessionId)));
+          yield* manager.close(sessionId);
+        } else {
+          assert.isTrue(Exit.isFailure(result));
+          assert.isFalse(yield* manager.isLive(sessionId));
+          assert.isTrue(Option.isNone(yield* manager.get(sessionId)));
+          assert.isUndefined(yield* mcpSessions.read(threadId));
+        }
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.ensuring(Deferred.succeed(resume, undefined).pipe(Effect.ignore)),
+        Effect.provide(
+          layerTest({
+            state,
+            pauseAttachWrite: { armed, paused, resume, fail: outcome === "failure" },
+          }),
+        ),
+        Effect.scoped,
+      );
+    }
   }),
 );
 

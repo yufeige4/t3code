@@ -656,4 +656,81 @@ fs.createReadStream(null, { fd: 3 }).on("end", quit).on("data", (chunk) => {
       expect(datagrams).toEqual([]);
     }),
   );
+
+  it.effect("drops late HTML renders after session replacement and deletes the orphan file", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-html-session-replaced");
+      const page = { html: "<p>session A</p>", title: "Session A", height: 200 };
+      const measuring = yield* Deferred.make<void>();
+      const proceed = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const storedPages = fileSystem
+          .readDirectory(config.attachmentsDir, { recursive: true })
+          .pipe(Effect.map((names) => names.filter((name) => name.endsWith(".html"))));
+
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("env-html-replace"),
+          threadId,
+          providerSessionId: "session-html-A",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1/mcp",
+          authorizationHeader: "Bearer html-A",
+          browserToolsAvailable: false,
+        });
+        const epochA = yield* mcpSessions.toolResultEpoch(threadId);
+
+        const publishing = yield* htmlRender
+          .publish({
+            threadId,
+            providerSessionId: "session-html-A",
+            epoch: epochA,
+            ...page,
+          })
+          .pipe(Effect.exit, Effect.forkChild);
+
+        yield* Deferred.await(measuring);
+        expect(yield* storedPages).toHaveLength(1);
+
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("env-html-replace"),
+          threadId,
+          providerSessionId: "session-html-B",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          endpoint: "http://127.0.0.1/mcp",
+          authorizationHeader: "Bearer html-B",
+          browserToolsAvailable: false,
+        });
+
+        yield* Deferred.succeed(proceed, undefined);
+        const exit = yield* Fiber.join(publishing);
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(yield* storedPages).toEqual([]);
+        expect(yield* mcpSessions.takeHtmlRender(threadId, page)).toBe(undefined);
+
+        const epochB = yield* mcpSessions.toolResultEpoch(threadId);
+        const pageB = { html: "<p>session B</p>", title: "Session B", height: 220 };
+        const refB = yield* htmlRender.publish({
+          threadId,
+          providerSessionId: "session-html-B",
+          epoch: epochB,
+          ...pageB,
+        });
+        expect(yield* mcpSessions.takeHtmlRender(threadId, pageB)).toEqual(refB);
+      }).pipe(
+        Effect.provide(
+          layerHtmlRender(
+            undefined,
+            Deferred.succeed(measuring, undefined).pipe(
+              Effect.andThen(Deferred.await(proceed)),
+              Effect.as(Option.none()),
+            ),
+          ),
+        ),
+      );
+    }),
+  );
 });

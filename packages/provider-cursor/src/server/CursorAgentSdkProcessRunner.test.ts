@@ -1,8 +1,6 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -250,55 +248,60 @@ describe("CursorAgentSdkWorkerProtocol", () => {
 });
 
 describe("cursorRipgrepEnv", () => {
-  it("resolves rg.exe next to the host platform package", () => {
-    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-rg-"));
-    const bin = NodePath.join(root, "bin");
-    NodeFS.mkdirSync(bin);
-    const manifest = NodePath.join(root, "package.json");
-    const binary = NodePath.join(bin, "rg.exe");
-    NodeFS.writeFileSync(manifest, "{}");
-    NodeFS.writeFileSync(binary, "");
-    try {
+  it.live("resolves rg.exe next to the host platform package", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-rg-" });
+      const bin = path.join(root, "bin");
+      yield* fs.makeDirectory(bin);
+      const manifest = path.join(root, "package.json");
+      const packageUrl = (yield* path.toFileUrl(manifest)).href;
+      const binary = path.join(bin, "rg.exe");
+      yield* fs.writeFileString(manifest, "{}");
+      yield* fs.writeFileString(binary, "");
       assert.equal(
-        resolveCursorRipgrepPath({
+        yield* resolveCursorRipgrepPath({
           platform: "win32",
           arch: "x64",
-          requireResolve: () => manifest,
+          resolvePackage: () => packageUrl,
         }),
         binary,
       );
       assert.equal(
-        resolveCursorRipgrepPath({
+        yield* resolveCursorRipgrepPath({
           platform: "win32",
           arch: "x64",
-          requireResolve: () => {
+          resolvePackage: () => {
             throw new Error("not installed");
           },
         }),
         undefined,
       );
-    } finally {
-      NodeFS.rmSync(root, { recursive: true, force: true });
-    }
-  });
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
-  it("points CURSOR_RIPGREP_PATH at rg.exe and prepends its directory on PATH", () => {
-    const env: NodeJS.ProcessEnv = {
-      Path: "C:\\Windows\\system32;I:\\GitHub\\t3code\\node_modules\\.bin",
-    };
-    applyCursorRipgrepEnv(env, {
-      ripgrepPath: "I:\\GitHub\\t3code\\node_modules\\@cursor\\sdk-win32-x64\\bin\\rg.exe",
-      pathDelimiter: ";",
-    });
-    assert.equal(
-      env.CURSOR_RIPGREP_PATH,
-      "I:\\GitHub\\t3code\\node_modules\\@cursor\\sdk-win32-x64\\bin\\rg.exe",
-    );
-    assert.equal(
-      env.Path,
-      "I:\\GitHub\\t3code\\node_modules\\@cursor\\sdk-win32-x64\\bin;C:\\Windows\\system32;I:\\GitHub\\t3code\\node_modules\\.bin",
-    );
-  });
+  it.effect("points CURSOR_RIPGREP_PATH at rg.exe and prepends its directory on PATH", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const env: NodeJS.ProcessEnv = {
+        Path: "C:\\Windows\\system32;I:\\GitHub\\t3code\\node_modules\\.bin",
+      };
+      applyCursorRipgrepEnv(env, {
+        ripgrepPath: "I:\\GitHub\\t3code\\node_modules\\@cursor\\sdk-win32-x64\\bin\\rg.exe",
+        pathDelimiter: ";",
+        dirname: path.dirname,
+      });
+      assert.equal(
+        env.CURSOR_RIPGREP_PATH,
+        "I:\\GitHub\\t3code\\node_modules\\@cursor\\sdk-win32-x64\\bin\\rg.exe",
+      );
+      assert.equal(
+        env.Path,
+        "I:\\GitHub\\t3code\\node_modules\\@cursor\\sdk-win32-x64\\bin;C:\\Windows\\system32;I:\\GitHub\\t3code\\node_modules\\.bin",
+      );
+    }).pipe(Effect.provide(NodePath.layerWin32)),
+  );
 });
 
 describe("scrubCursorWorkerEnvironment", () => {

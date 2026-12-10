@@ -346,6 +346,18 @@ const fullAccessThreadId = ThreadId.make("mcp-core-full-access-thread");
 it.effect("returns an HTML render reference that Codex and Claude tool rows both carry", () =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    for (const targetThreadId of [threadId, fullAccessThreadId]) {
+      yield* mcpSessions.set({
+        environmentId: scope.environmentId,
+        threadId: targetThreadId,
+        providerSessionId: scope.thread!.providerSessionId,
+        providerInstanceId: scope.thread!.providerInstanceId,
+        endpoint: "http://127.0.0.1/mcp",
+        authorizationHeader: "Bearer mcp-core-token",
+        browserToolsAvailable: false,
+      });
+    }
     const result = yield* server
       .callTool({
         name: "html_render",
@@ -388,7 +400,7 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
     Effect.provide(
       McpHttpServer.layerHtmlToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provide(McpProviderSessions.layer),
+        Layer.provideMerge(McpProviderSessions.layer),
         Layer.provide(PreviewBrowser.layer),
         Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-html-render-" })),
         Layer.provide(

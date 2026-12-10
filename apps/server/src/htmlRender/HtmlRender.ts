@@ -150,6 +150,8 @@ export class HtmlRender extends Context.Service<
     readonly publish: (
       input: HtmlRenderSource & {
         readonly threadId: ThreadId;
+        readonly providerSessionId?: string | undefined;
+        readonly epoch?: number | undefined;
         readonly title: string;
         readonly height: number;
       },
@@ -501,6 +503,8 @@ const make = Effect.gen(function* () {
   const publish = Effect.fn("HtmlRender.publish")(function* (
     input: HtmlRenderSource & {
       readonly threadId: ThreadId;
+      readonly providerSessionId?: string | undefined;
+      readonly epoch?: number | undefined;
       readonly title: string;
       readonly height: number;
     },
@@ -528,13 +532,13 @@ const make = Effect.gen(function* () {
       Effect.mapError((cause) => new HtmlRenderStoreError({ cause })),
       Effect.uninterruptible,
       Effect.andThen(measure(html)),
-      Effect.andThen((heights) => {
-        const reference: HtmlRenderReference = {
-          ...baseReference,
-          ...(heights === undefined ? {} : { heights }),
-        };
-        return mcpSessions
-          .recordHtmlRender(
+      Effect.flatMap((heights) =>
+        Effect.gen(function* () {
+          const reference: HtmlRenderReference = {
+            ...baseReference,
+            ...(heights === undefined ? {} : { heights }),
+          };
+          const recorded = yield* mcpSessions.recordHtmlRender(
             input.threadId,
             {
               html: source,
@@ -543,9 +547,22 @@ const make = Effect.gen(function* () {
               height: input.height,
             },
             reference,
-          )
-          .pipe(Effect.as(reference));
-      }),
+            {
+              ...(input.providerSessionId === undefined
+                ? {}
+                : { providerSessionId: input.providerSessionId }),
+              ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
+            },
+          );
+          if (!recorded) {
+            yield* fileSystem.remove(filePath, { force: true }).pipe(Effect.ignore);
+            return yield* new HtmlRenderStoreError({
+              cause: new Error("Provider session or turn changed while publishing HTML render."),
+            });
+          }
+          return reference;
+        }),
+      ),
       // An interrupted publish must leave neither an attachment nor a recoverable reference.
       Effect.onError(() =>
         Effect.all(

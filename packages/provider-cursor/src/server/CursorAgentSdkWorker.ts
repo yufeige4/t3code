@@ -1,5 +1,4 @@
 import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
-import * as NodePath from "node:path";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -8,7 +7,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import type * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import type * as Path from "effect/Path";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
@@ -604,15 +603,20 @@ export async function runCursorSdkWorker(
 ): Promise<void> {
   scrubCursorWorkerEnvironment(process.env);
   // Prefer the host platform rg.exe. pnpm may still hoist a Linux ELF as `.bin/rg` on Windows.
-  applyCursorRipgrepEnv(process.env, {
-    ripgrepPath: resolveCursorRipgrepPath({
-      // oxlint-disable-next-line t3code/no-global-process-runtime -- Worker bootstrap has no Effect runtime.
-      platform: process.platform,
-      // oxlint-disable-next-line t3code/no-global-process-runtime -- Worker bootstrap has no Effect runtime.
-      arch: process.arch,
-    }),
-    pathDelimiter: NodePath.delimiter,
-  });
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Worker bootstrap reads the host before starting the SDK.
+  const platform = process.platform;
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Worker bootstrap reads the host before starting the SDK.
+  const arch = process.arch;
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      applyCursorRipgrepEnv(process.env, {
+        ripgrepPath: yield* resolveCursorRipgrepPath({ platform, arch }),
+        pathDelimiter: platform === "win32" ? ";" : ":",
+        dirname: path.dirname,
+      });
+    }).pipe(Effect.provide(platformLayer)),
+  );
 
   // Reserve fd 1 exclusively for NDJSON frames; redirect stray SDK logs to stderr.
   const rawStdoutWrite = process.stdout.write.bind(process.stdout);

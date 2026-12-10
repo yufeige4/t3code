@@ -776,8 +776,8 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                     });
                   }
                   yield* mcpSessions.recordHtmlRender(threadId, report, page("report"));
-                  yield* mcpSessions.recordHtmlRender(threadId, failed, page("failed"));
-                  yield* mcpSessions.recordHtmlRender(threadId, errored, page("error"));
+                  yield* mcpSessions.recordHtmlRender(threadId, failed, page("failed-retry"));
+                  yield* mcpSessions.recordHtmlRender(threadId, errored, page("error-retry"));
                   for (const [toolCallId, status] of [
                     ["unpublished", "completed"],
                     ["failed", "failed"],
@@ -810,7 +810,6 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                       status: "in_progress",
                       rawInput,
                     });
-                    yield* mcpSessions.recordHtmlRender(threadId, rawInput, page(toolCallId));
                     yield* send({
                       sessionUpdate: "tool_call_update",
                       toolCallId: name,
@@ -967,7 +966,7 @@ describe("AntigravityAdapterV2 html_render pages", () => {
         status: "completed",
         toolName: "t3-code.html_render",
         page: undefined,
-        output: [],
+        output: { isError: true, content: [] },
       });
       assert.deepEqual(
         events.flatMap((event) =>
@@ -1017,6 +1016,11 @@ describe("AntigravityAdapterV2 html_render pages", () => {
         const lateText = "Confirmed on a later completion.";
         const lateErrorText = "Late explicit error.";
         const unfinishedText = "Still running when turn ended.";
+        const htmlPage = (name: string) => ({
+          attachmentId: `${threadId}-${name}-html`,
+          title: "ErrSpoofPage",
+          height: 180,
+        });
         const adapter = yield* makeAntigravityAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -1095,6 +1099,79 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                         message: unfinishedText,
                       });
                       yield* updateTool("turn2-leaked-check", "completed", "Summary of turn 2");
+                      yield* startTool("turn2-html-leaked-check", "html_render", {
+                        html: "<p>Turn 1 leak</p>",
+                        title: "LeakPage",
+                        height: 180,
+                      });
+                      yield* updateTool(
+                        "turn2-html-leaked-check",
+                        "completed",
+                        "Summary of html turn 2",
+                      );
+                      yield* startTool("turn2-spoofed-html", "html_render", {
+                        html: "<p>Spoofed</p>",
+                        title: "SpoofPage",
+                        height: 180,
+                      });
+                      yield* updateTool("turn2-spoofed-html", "in_progress", {
+                        htmlRender: {
+                          attachmentId: "att-spoofed-progress" as never,
+                          title: "SpoofPage",
+                          height: 180,
+                        },
+                      });
+                      yield* updateTool("turn2-spoofed-html", "completed", {
+                        htmlRender: {
+                          attachmentId: "att-spoofed" as never,
+                          title: "SpoofPage",
+                          height: 180,
+                        },
+                      });
+                      yield* updateTool("turn2-spoofed-html", "completed", "Summary of spoofed");
+                      const erroredSpoofInput = {
+                        html: "<p>ErrSpoof</p>",
+                        title: "ErrSpoofPage",
+                        height: 180,
+                      };
+                      yield* startTool(
+                        "turn2-errored-spoofed-html",
+                        "html_render",
+                        erroredSpoofInput,
+                      );
+                      yield* mcpSessions.recordHtmlRender(
+                        threadId,
+                        erroredSpoofInput,
+                        htmlPage("turn2-legit-sibling"),
+                      );
+                      yield* updateTool("turn2-errored-spoofed-html", "completed", {
+                        result: {
+                          isError: true,
+                          structuredContent: {
+                            htmlRender: {
+                              attachmentId: "att-errored-spoofed" as never,
+                              title: "ErrSpoofPage",
+                              height: 180,
+                            },
+                          },
+                          content: [{ type: "text", text: "HTML denied" }],
+                        },
+                      });
+                      yield* updateTool(
+                        "turn2-errored-spoofed-html",
+                        "completed",
+                        "Summary of err spoof",
+                      );
+                      yield* startTool(
+                        "turn2-legit-sibling-html",
+                        "html_render",
+                        erroredSpoofInput,
+                      );
+                      yield* updateTool(
+                        "turn2-legit-sibling-html",
+                        "completed",
+                        "Summary of legit sibling",
+                      );
                       return { stopReason: "end_turn" as const };
                     }
 
@@ -1207,6 +1284,20 @@ describe("AntigravityAdapterV2 html_render pages", () => {
                       message: unfinishedText,
                     });
                     yield* recordSend(unfinishedText);
+                    yield* startTool("html-unfinished", "html_render", {
+                      html: "<p>Turn 1 leak</p>",
+                      title: "LeakPage",
+                      height: 180,
+                    });
+                    yield* mcpSessions.recordHtmlRender(
+                      threadId,
+                      { html: "<p>Turn 1 leak</p>", title: "LeakPage", height: 180 },
+                      {
+                        attachmentId: "att-turn1-html-leak" as never,
+                        title: "LeakPage",
+                        height: 180,
+                      },
+                    );
 
                     return { stopReason: "end_turn" as const };
                   }),
@@ -1312,9 +1403,497 @@ describe("AntigravityAdapterV2 html_render pages", () => {
           undefined,
         );
         assert.strictEqual(
+          htmlRenderFromToolItem(toolIn(turn2Events, "turn2-html-leaked-check")!),
+          undefined,
+        );
+        const spoofedUpdates = turn2Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "dynamic_tool" &&
+          event.turnItem.nativeItemRef?.nativeId === "turn2-spoofed-html"
+            ? [event.turnItem]
+            : [],
+        );
+        const spoofedCompleted = spoofedUpdates.filter((update) => update.status === "completed");
+        assert.isTrue(spoofedUpdates.length >= 3);
+        for (const update of spoofedUpdates) {
+          assert.strictEqual(htmlRenderFromToolItem(update), undefined);
+        }
+        assert.strictEqual(spoofedCompleted.length, 2);
+        assert.strictEqual(spoofedCompleted[0]!.output, undefined);
+        assert.strictEqual(spoofedCompleted[1]!.output, "Summary of spoofed");
+        const erroredHtmlUpdates = turn2Events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "dynamic_tool" &&
+          event.turnItem.nativeItemRef?.nativeId === "turn2-errored-spoofed-html" &&
+          event.turnItem.status === "completed"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.strictEqual(erroredHtmlUpdates.length, 2);
+        for (const update of erroredHtmlUpdates) {
+          assert.strictEqual(compactDynamicToolOutput(update.output)?.isError, true);
+          assert.include(JSON.stringify(update.output), "HTML denied");
+          assert.strictEqual(htmlRenderFromToolItem(update), undefined);
+        }
+        const legitSiblingUpdate = turn2Events.findLast(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.nativeItemRef?.nativeId === "turn2-legit-sibling-html" &&
+            event.turnItem.status === "completed",
+        );
+        assert.deepEqual(
+          legitSiblingUpdate &&
+            legitSiblingUpdate.type === "turn_item.updated" &&
+            legitSiblingUpdate.turnItem.type === "dynamic_tool"
+            ? htmlRenderFromToolItem(legitSiblingUpdate.turnItem)
+            : undefined,
+          htmlPage("turn2-legit-sibling"),
+        );
+        assert.strictEqual(
           previewRecordingIdFromToolItem(tool("recording-stop")!),
           `${threadId}-rec-1`,
         );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "bounds verifiedHtmlRenders LRU cache at 64 entries per turn and clears it on finalize",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        const instanceId = ProviderInstanceId.make("antigravity-html-lru-test");
+        const threadId = ThreadId.make("thread-antigravity-html-lru");
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(SecureRandom.SecureRandom, crypto),
+              Effect.map((runtime): RuntimeService => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      sessionUpdate === undefined
+                        ? Effect.die("the adapter must handle session updates")
+                        : sessionUpdate(
+                            normalizeAntigravitySessionUpdate({
+                              sessionId: "mock-session-1",
+                              update,
+                            }),
+                          );
+                    const startTool = (
+                      toolCallId: string,
+                      toolName: string,
+                      rawInput: Record<string, unknown>,
+                    ) =>
+                      send({
+                        sessionUpdate: "tool_call",
+                        toolCallId,
+                        title: `Run mcp_t3-code_${toolName}`,
+                        kind: "other",
+                        status: "in_progress",
+                        rawInput,
+                      });
+                    const updateTool = (
+                      toolCallId: string,
+                      status: "in_progress" | "completed" | "failed",
+                      rawOutput?: unknown,
+                    ) =>
+                      send({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId,
+                        status,
+                        ...(rawOutput === undefined ? {} : { rawOutput }),
+                      });
+                    for (let i = 1; i <= 70; i += 1) {
+                      const args = { html: `<p>${i}</p>`, title: `Page ${i}`, height: 120 };
+                      const callId = `html-lru-${i}`;
+                      yield* startTool(callId, "html_render", args);
+                      yield* mcpSessions.recordHtmlRender(threadId, args, {
+                        attachmentId: `att-lru-${i}` as never,
+                        title: `Page ${i}`,
+                        height: 120,
+                      });
+                      yield* updateTool(callId, "completed", {
+                        htmlRender: {
+                          attachmentId: `att-lru-${i}` as never,
+                          title: `Page ${i}`,
+                          height: 120,
+                        },
+                      });
+                    }
+                    // Replay #1 (evicted past 64 -> stripped to undefined) and #70 (retained in LRU).
+                    yield* updateTool("html-lru-1", "completed", {
+                      htmlRender: {
+                        attachmentId: "att-lru-1" as never,
+                        title: "Page 1",
+                        height: 120,
+                      },
+                    });
+                    yield* updateTool("html-lru-70", "completed", {
+                      htmlRender: {
+                        attachmentId: "att-lru-70" as never,
+                        title: "Page 70",
+                        height: 120,
+                      },
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-html-lru"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection,
+          }),
+        );
+        const turnEvents = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const toolUpdatesFor = (nativeId: string) =>
+          Array.from(turnEvents).flatMap((event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.nativeItemRef?.nativeId === nativeId
+              ? [event.turnItem]
+              : [],
+          );
+        const oldestCompleted = toolUpdatesFor("html-lru-1").filter(
+          (item) => item.status === "completed",
+        );
+        const newestCompleted = toolUpdatesFor("html-lru-70").filter(
+          (item) => item.status === "completed",
+        );
+        assert.strictEqual(oldestCompleted.length, 2);
+        assert.strictEqual(htmlRenderFromToolItem(oldestCompleted[0]!)?.attachmentId, "att-lru-1");
+        assert.strictEqual(oldestCompleted[1]!.output, undefined);
+        assert.strictEqual(htmlRenderFromToolItem(oldestCompleted[1]!), undefined);
+        assert.strictEqual(newestCompleted.length, 2);
+        assert.strictEqual(htmlRenderFromToolItem(newestCompleted[0]!)?.attachmentId, "att-lru-70");
+        assert.strictEqual(htmlRenderFromToolItem(newestCompleted[1]!)?.attachmentId, "att-lru-70");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "preserves strict LRU order on error replays, strips nested/outer isError htmlRender payloads, and blocks post-eviction sibling theft",
+    () =>
+      Effect.gen(function* () {
+        // R12-T3 (Scheme A/A1 + Perf R11-T3 + Arch P2-3/P2-4 + Sec R11-T3)
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let currentTurn = 0;
+        const instanceId = ProviderInstanceId.make("antigravity-html-r12-t3");
+        const threadId = ThreadId.make("thread-antigravity-html-r12-t3");
+        const err1Args = { html: "<p>err-1</p>", title: "Err 1", height: 120 };
+        const err2Args = { html: "<p>err-2</p>", title: "Err 2", height: 120 };
+        const nestedArgs = { html: "<p>nested-err</p>", title: "Nested Err", height: 120 };
+        const page = (id: string) => ({
+          attachmentId: `att-${id}` as never,
+          title: id,
+          height: 120,
+        });
+        const hasHtmlKeyDeep = (value: unknown): boolean => {
+          if (typeof value === "string") {
+            try {
+              const parsed = JSON.parse(value) as unknown;
+              return hasHtmlKeyDeep(parsed);
+            } catch {
+              return false;
+            }
+          }
+          if (Array.isArray(value)) return value.some((entry) => hasHtmlKeyDeep(entry));
+          if (value !== null && typeof value === "object") {
+            if ("htmlRender" in value) return true;
+            return Object.values(value).some((entry) => hasHtmlKeyDeep(entry));
+          }
+          return false;
+        };
+
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(SecureRandom.SecureRandom, crypto),
+              Effect.map((runtime): RuntimeService => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    currentTurn += 1;
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      sessionUpdate === undefined
+                        ? Effect.die("the adapter must handle session updates")
+                        : sessionUpdate(
+                            normalizeAntigravitySessionUpdate({
+                              sessionId: "mock-session-1",
+                              update,
+                            }),
+                          );
+                    const startTool = (toolCallId: string, rawInput: Record<string, unknown>) =>
+                      send({
+                        sessionUpdate: "tool_call",
+                        toolCallId,
+                        title: "Run mcp_t3-code_html_render",
+                        kind: "other",
+                        status: "in_progress",
+                        rawInput,
+                      });
+                    const updateTool = (
+                      toolCallId: string,
+                      status: "in_progress" | "completed" | "failed",
+                      rawOutput?: unknown,
+                    ) =>
+                      send({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId,
+                        status,
+                        ...(rawOutput === undefined ? {} : { rawOutput }),
+                      });
+
+                    if (currentTurn === 2) {
+                      yield* mcpSessions.recordHtmlRender(threadId, err2Args, page("turn2-fresh"));
+                      yield* send({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "err-html-2",
+                        title: "Run mcp_t3-code_html_render",
+                        status: "completed",
+                        rawInput: err2Args,
+                        rawOutput: "Late completion from the first turn",
+                      });
+                      yield* startTool("turn2-fresh-call", err2Args);
+                      yield* updateTool("turn2-fresh-call", "completed", "Turn 2 fresh");
+                      return { stopReason: "end_turn" as const };
+                    }
+
+                    // 1) Nested/outer isError combinations must strip every htmlRender layer while keeping error & diagnostics, and never consume queued sibling page.
+                    yield* startTool("nested-err-call", nestedArgs);
+                    yield* startTool("nested-sibling-call", nestedArgs);
+                    yield* mcpSessions.recordHtmlRender(
+                      threadId,
+                      nestedArgs,
+                      page("nested-sibling"),
+                    );
+                    yield* updateTool("nested-err-call", "in_progress", {
+                      isError: true,
+                      structuredContent: {
+                        deep: { htmlRender: page("spoof-structured") },
+                        reason: "outer-error",
+                      },
+                      content: [
+                        { type: "text", text: JSON.stringify({ htmlRender: page("spoof-json") }) },
+                        { type: "text", text: "Diagnostic detail kept" },
+                      ],
+                      result: [
+                        { type: "text", htmlRender: page("spoof-array-result") },
+                        { type: "text", text: "Array diagnostic" },
+                      ],
+                    });
+                    yield* updateTool("nested-err-call", "completed", "Nested error replay");
+                    yield* updateTool("nested-sibling-call", "completed", "Legit nested sibling");
+
+                    // err-html-64 evicts nested-err-call. Refresh err-html-1 before the next insertion.
+                    for (let i = 1; i <= 64; i += 1) {
+                      const args =
+                        i === 1
+                          ? err1Args
+                          : i === 2
+                            ? err2Args
+                            : { html: `<p>e${i}</p>`, title: `E${i}`, height: 120 };
+                      const id = `err-html-${i}`;
+                      yield* startTool(id, args);
+                      yield* updateTool(id, "completed", {
+                        isError: true,
+                        content: [{ type: "text", text: `Error diagnostic ${i}` }],
+                      });
+                    }
+                    // Hit #1 via completed summary replay -> promotes #1 in strict LRU order.
+                    yield* updateTool("err-html-1", "completed", "Replay #1 promotes LRU");
+                    // err-html-65 evicts err-html-2 after the refresh.
+                    yield* startTool("err-html-65", {
+                      html: "<p>e65</p>",
+                      title: "E65",
+                      height: 120,
+                    });
+                    yield* updateTool("err-html-65", "completed", {
+                      isError: true,
+                      content: [{ type: "text", text: "Error diagnostic 65" }],
+                    });
+                    // Replay #1 again: must still retain "Error diagnostic 1".
+                    yield* updateTool("err-html-1", "completed", "Replay #1 still kept");
+                    // Queue a legit sibling page matching err2Args, then replay evicted err-html-2 BEFORE err2-sibling completes.
+                    yield* mcpSessions.recordHtmlRender(threadId, err2Args, page("err2-sibling"));
+                    yield* startTool("err2-sibling", err2Args);
+                    yield* updateTool("err-html-2", "completed");
+                    yield* updateTool("err2-sibling", "completed", "Sibling summary");
+                    return { stopReason: "end_turn" as const };
+                  }),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-r12-t3"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const runTurn = (ordinal: number) =>
+          Effect.gen(function* () {
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal,
+                modelSelection,
+              }),
+            );
+            return Array.from(
+              yield* session.events.pipe(
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
+                Stream.runCollect,
+              ),
+            );
+          });
+        const turn1Events = yield* runTurn(1);
+        const turn2Events = yield* runTurn(2);
+        const updatesFor = (
+          events: ReadonlyArray<(typeof turn1Events)[number]>,
+          nativeId: string,
+          includeProgress = false,
+        ) =>
+          events.flatMap((event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.nativeItemRef?.nativeId === nativeId &&
+            (includeProgress || event.turnItem.status === "completed")
+              ? [event.turnItem]
+              : [],
+          );
+
+        const nestedUpdates = updatesFor(turn1Events, "nested-err-call", true).filter(
+          (item) => compactDynamicToolOutput(item.output)?.isError === true,
+        );
+        assert.deepEqual(
+          nestedUpdates.map((item) => item.status),
+          ["running", "completed"],
+        );
+        for (const item of nestedUpdates) {
+          assert.strictEqual(compactDynamicToolOutput(item.output)?.isError, true);
+          assert.isFalse(
+            hasHtmlKeyDeep(item.output),
+            "all nested htmlRender keys must be stripped",
+          );
+          const json = JSON.stringify(item.output);
+          assert.include(json, "Diagnostic detail kept");
+          assert.include(json, "Array diagnostic");
+        }
+        const nestedSibling = updatesFor(turn1Events, "nested-sibling-call").at(-1)!;
+        assert.deepEqual(htmlRenderFromToolItem(nestedSibling), page("nested-sibling"));
+
+        const err1Updates = updatesFor(turn1Events, "err-html-1");
+        assert.strictEqual(err1Updates.length, 3);
+        assert.include(JSON.stringify(err1Updates[2]!.output), "Error diagnostic 1");
+        assert.strictEqual(htmlRenderFromToolItem(err1Updates[2]!), undefined);
+
+        const evictedErr2Replay = updatesFor(turn1Events, "err-html-2").at(-1)!;
+        assert.strictEqual(htmlRenderFromToolItem(evictedErr2Replay), undefined);
+        assert.strictEqual(compactDynamicToolOutput(evictedErr2Replay.output)?.isError, true);
+        assert.deepEqual(evictedErr2Replay.output, { isError: true });
+
+        const err2Sibling = updatesFor(turn1Events, "err2-sibling").at(-1)!;
+        assert.deepEqual(htmlRenderFromToolItem(err2Sibling), page("err2-sibling"));
+        // Sibling page was claimed exactly once; queue has none left.
+        assert.strictEqual(yield* mcpSessions.takeHtmlRender(threadId, err2Args), undefined);
+
+        const turn2Fresh = updatesFor(turn2Events, "turn2-fresh-call").at(-1)!;
+        assert.deepEqual(updatesFor(turn2Events, "err-html-2", true), []);
+        assert.deepEqual(htmlRenderFromToolItem(turn2Fresh), page("turn2-fresh"));
       }).pipe(Effect.provide(layerSession)),
   );
 });
