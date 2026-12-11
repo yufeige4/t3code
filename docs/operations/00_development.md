@@ -46,6 +46,14 @@ With `origin` on the mirror, use `src` instead of `gh`. PRs into `main` still me
 - **Sharing:** `vp run dev --share` exposes the web port over Tailscale and prints a pairing URL. Add `--built` to serve `apps/web/dist` via `vp build --watch` (no HMR, faster over slow links). Never set `VITE_HTTP_URL` or `VITE_WS_URL` in dev—Vite proxies `/api` and `/ws` single-origin.
 - **Startup profiling:** `vp run profile:startup` captures the first 20 s of Node processes under `.t3/startup-profiles/<timestamp>`.
 
+### 连接个人智能体工作台
+
+在同一台机器启动 My-Super-Agent 的 Studio，构建工作台后先确认本机 `/studio/` 可用。启动 T3 时可通过 `T3_STUDIO_UPSTREAM_URL` 指定 Studio 的 HTTP 回环地址，默认 `http://127.0.0.1:4000`。将 `T3_STUDIO_TOKEN_FILE` 设置为 Studio 启动信息中的绝对令牌文件路径，并确保 T3 服务账户可读取。换票和受控 MCP 调用会实时读取令牌文件。
+
+登录 T3 后，从侧栏「助手」进入工作台。T3 的已配对主人会话可以一键解锁。同一 Studio 服务同时承载 T3 内嵌入口和本机直连入口。在桌面侧栏选择 FlowEverything 后，点「打开 FlowEverything」进入本机控制台，可用浏览器返回键回到 T3。地址由 `T3_FLOWEVERYTHING_URL` 配置，默认 `http://127.0.0.1:5900/ui/`。手机宽度下显示本机可用提示。
+
+FlowEverything 使用独立主机名隔离 T3 浏览器会话。若两个入口使用同一 HTTP 回环主机名，FlowEverything 链接会使用本机回环别名，保留端口和路径。自定义 HTTPS 地址请配置独立主机名。
+
 ### Replay provider
 
 `vp run dev` registers `Replay (dev)` ([dev-replay-agent.ts](../../apps/server/scripts/dev-replay-agent.ts)), a local ACP agent that streams recorded transcripts without calling a paid model. Add scenarios under `SCENARIOS` pointing at a generic ACP fixture (`registry_transcript.ndjson`) or a file in `apps/server/scripts/dev-replay`.

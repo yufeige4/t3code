@@ -356,6 +356,37 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+export class ProjectMcpServerOwnershipConflict extends Schema.TaggedError<ProjectMcpServerOwnershipConflict>()(
+  "ProjectMcpServerOwnershipConflict",
+  {},
+) {}
+
+type ProjectMcpWriteCondition = {
+  readonly ifAbsentOrMatchingHeader: { readonly name: string; readonly value: string };
+};
+
+function setOwnedProjectMcpServer(
+  current: ServerSettings,
+  projectId: ProjectId,
+  name: McpServerName,
+  server: McpServerProjectOverride | null,
+  condition?: ProjectMcpWriteCondition,
+): Effect.Effect<ServerSettings, ProjectMcpServerOwnershipConflict> {
+  const previous = current.projectSettingsOverrides[projectId]?.mcpServers?.[name];
+  const required = condition?.ifAbsentOrMatchingHeader;
+  if (previous && required) {
+    const matching =
+      previous.transport?.type === "http"
+        ? previous.transport.headers.filter(
+            (entry) => entry.name.toLowerCase() === required.name.toLowerCase(),
+          )
+        : [];
+    if (matching.length !== 1 || matching[0]?.value !== required.value)
+      return Effect.fail(new ProjectMcpServerOwnershipConflict());
+  }
+  return Effect.succeed(setProjectMcpServer(current, projectId, name, server));
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -382,7 +413,8 @@ export class ServerSettingsService extends Context.Service<
       projectId: ProjectId,
       name: McpServerName,
       server: McpServerProjectOverride | null,
-    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+      condition?: ProjectMcpWriteCondition,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError | ProjectMcpServerOwnershipConflict>;
 
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
@@ -420,9 +452,9 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
-  const updateTestSettings = (
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+  const updateTestSettings = <E>(
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
@@ -449,9 +481,9 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),
-    updateProjectMcpServer: (projectId, name, server) =>
+    updateProjectMcpServer: (projectId, name, server, condition) =>
       updateTestSettings((currentSettings) =>
-        Effect.succeed(setProjectMcpServer(currentSettings, projectId, name, server)),
+        setOwnedProjectMcpServer(currentSettings, projectId, name, server, condition),
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
@@ -1488,10 +1520,10 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const updateAndPersistSettings = (
+  const updateAndPersistSettings = <E>(
     patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+    update: (current: ServerSettings) => Effect.Effect<ServerSettings, E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1744,9 +1776,9 @@ const make = Effect.gen(function* () {
           return applyProviderInstanceMutation(patched, mutation);
         }),
       ),
-    updateProjectMcpServer: (projectId, name, server) =>
+    updateProjectMcpServer: (projectId, name, server, condition) =>
       updateAndPersistSettings({}, (current) =>
-        Effect.succeed(setProjectMcpServer(current, projectId, name, server)),
+        setOwnedProjectMcpServer(current, projectId, name, server, condition),
       ),
     withSettingsSnapshot,
     get streamChanges() {

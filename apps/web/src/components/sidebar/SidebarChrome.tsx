@@ -1,4 +1,11 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  BotIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+  WorkflowIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -302,6 +309,22 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               onClick={handleIssuesClick}
             />
           ) : null}
+          <SidebarUtilityItem
+            icon={<BotIcon />}
+            label={gt({ context: "open the personal agent workbench" })`Bots`}
+            onClick={() => {
+              closeMobileSidebar();
+              void navigate({ to: "/bots" });
+            }}
+          />
+          <SidebarUtilityItem
+            icon={<WorkflowIcon />}
+            label={gt`FlowEverything`}
+            onClick={() => {
+              closeMobileSidebar();
+              void navigate({ to: "/floweverything" });
+            }}
+          />
           {!hiddenEntries.includes("usage") ? (
             <SidebarUtilityItem
               icon={<ChartNoAxesColumnIcon />}

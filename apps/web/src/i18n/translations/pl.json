@@ -24671,5 +24671,13 @@
   "b04d07a7e53f477b": "Model OpenRouter, który transkrybuje Twoje dyktowanie.",
   "e7099a2abf7a2773": "tts text to speech synteza mowy czytanie na głos czytaj mów głos odtwarzanie Grok OpenRouter ElevenLabs",
   "9cbfb8fc9be6b579": ["Obserwowanie pull requestów ", ["references"]],
-  "8aa9ad39cfb09049": "Relay ogranicza aktualizacje aktywności agenta z tego środowiska."
+  "8aa9ad39cfb09049": "Relay ogranicza aktualizacje aktywności agenta z tego środowiska.",
+  "2464b8ca1de79405": "Asystenci",
+  "2e4763c9f2b616c0": "Sprawdzanie sesji Studio…",
+  "5f9067b32ec28468": "Zaloguj się do T3 Code, aby otworzyć Studio.",
+  "2e64f1702cbd0e08": "Otwórz FlowEverything",
+  "dabf9092afe64a5b": "Wczytywanie FlowEverything…",
+  "b9c23bd3592b1abb": "FlowEverything jest niedostępne.",
+  "8b8d767a14d001d2": "Otwórz FlowEverything na komputerze.",
+  "0e2af0aeae14341f": "FlowEverything"
 }

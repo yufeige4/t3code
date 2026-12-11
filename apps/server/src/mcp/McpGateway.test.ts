@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   EventId,
   type OrchestrationV2DomainEvent,
+  ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
   type ResolvedMcpServer,
@@ -19,8 +20,11 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { HttpRouter } from "effect/http";
+import { vi } from "vite-plus/test";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -102,6 +106,11 @@ const mockUpstream = Effect.acquireRelease(
             if (path === "/moved") {
               response.writeHead(302, { location: `${base}/elsewhere` });
               return response.end();
+            }
+            if (path === "/v1/mcp") {
+              if (body.includes('"method":"tools/call"') && !request.headers["x-t3-caller-run-id"])
+                return json(403, { error: "MCP_CALLER_THREAD_UNAUTHORIZED" });
+              return json(200, { jsonrpc: "2.0", id: 1, result: {} });
             }
             if (path !== "/mcp") return json(404, {});
             const token = (request.headers.authorization ?? "").replace(/^Bearer /, "");
@@ -285,6 +294,10 @@ const shared = McpGateway.layer.pipe(
 const handlerFor = (
   services: Context.Context<McpGateway.McpGateway | McpClientOAuth.McpClientOAuth>,
   options: { readonly enabled: boolean; readonly servers: ReadonlyArray<ResolvedMcpServer> },
+  fixture?: {
+    readonly projectionLayer: typeof projections;
+    readonly settingsLayer: ReturnType<typeof ServerSettings.ServerSettingsService.layerTest>;
+  },
 ) =>
   Effect.acquireRelease(
     Effect.sync(() =>
@@ -292,20 +305,21 @@ const handlerFor = (
         McpGatewayHttp.layer.pipe(
           Layer.provide(Layer.succeedContext(services)),
           Layer.provide(registry),
-          Layer.provide(projections),
+          Layer.provide(fixture?.projectionLayer ?? projections),
           Layer.provide(
             McpSignInNotices.layer.pipe(Layer.provide(Layer.mergeAll(projections, eventSink, ids))),
           ),
           Layer.provide(
-            ServerSettings.ServerSettingsService.layerTest({
-              mcpGatewayEnabled: options.enabled,
-              mcpServers: Object.fromEntries(
-                options.servers.map((server) => [
-                  server.name,
-                  { enabled: true, transport: server.transport },
-                ]),
-              ),
-            }),
+            fixture?.settingsLayer ??
+              ServerSettings.ServerSettingsService.layerTest({
+                mcpGatewayEnabled: options.enabled,
+                mcpServers: Object.fromEntries(
+                  options.servers.map((server) => [
+                    server.name,
+                    { enabled: true, transport: server.transport },
+                  ]),
+                ),
+              }),
           ),
         ),
         { disableLogger: true },
@@ -530,6 +544,123 @@ it.live("relays a routed session to its upstream with T3's token added only ther
       ["Bearer first", "Bearer second"],
     );
   }).pipe(Effect.scoped),
+);
+
+it.live(
+  "WB-25 and WB-26: the Studio relay derives its first run and rechecks the same connection against project settings",
+  () =>
+    Effect.gen(function* () {
+      const upstream = yield* mockUpstream;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-studio-gateway-test-" });
+      const tokenFile = path.join(root, "studio-token.txt");
+      const adminToken = "isolated-studio-fixture-".repeat(2);
+      yield* fs.writeFileString(tokenFile, adminToken + "\n");
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          vi.stubEnv("T3_STUDIO_UPSTREAM_URL", upstream.base);
+          vi.stubEnv("T3_STUDIO_TOKEN_FILE", tokenFile);
+        }),
+        () => Effect.sync(() => vi.unstubAllEnvs()),
+      );
+
+      const services = yield* Layer.build(shared);
+      const settingsServices = yield* Layer.build(ServerSettings.ServerSettingsService.layerTest());
+      const settings = Context.get(settingsServices, ServerSettings.ServerSettingsService);
+      const settingsLayer = Layer.succeedContext(settingsServices);
+      const projectId = ProjectId.make("studio-gateway-project");
+      const server: ResolvedMcpServer = {
+        name: "studio-core",
+        transport: {
+          type: "http",
+          url: `${upstream.base}/v1/mcp`,
+          headers: [
+            { name: "X-Studio-Managed-By", value: "personal-agent-studio", sensitive: false },
+            { name: "X-Studio-Agent-Id", value: "aihot-curator", sensitive: false },
+          ],
+        },
+      };
+      yield* settings.updateProjectMcpServer(projectId, "studio-core", {
+        enabled: true,
+        transport: server.transport,
+      });
+      let ordinal: number | undefined = 1;
+      const projectionLayer = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        getThreadShell: () => Effect.succeed({ projectId, toolOverrides: undefined } as never),
+        getRunningTurnContext: () =>
+          Effect.sync(() => ({
+            run:
+              ordinal === undefined
+                ? undefined
+                : ({
+                    id: RunId.make(`studio-run-${ordinal}`),
+                    ordinal,
+                    providerInstanceId: claude,
+                  } as never),
+            providerThread: undefined,
+            providerTurn: undefined,
+          })),
+      });
+      const gateway = Context.get(services, McpGateway.McpGateway);
+      const routed = yield* gateway.route({
+        enabled: false,
+        providerInstanceId: claude,
+        threadId: threadA,
+        credentialId: "credential-a",
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer session-a",
+        tools: agentTools([server], []),
+      });
+      assert.include(JSON.stringify(routed), "/mcp/up/studio-core");
+      assert.notInclude(JSON.stringify(routed), adminToken);
+      const { handler } = yield* handlerFor(
+        services,
+        { enabled: false, servers: [] },
+        { projectionLayer, settingsLayer },
+      );
+      const invoke = () =>
+        call(handler, "/mcp/up/studio-core", {
+          bearer: "session-a",
+          body: rpc("tools/call", 2),
+          headers: {
+            "x-t3-caller-thread-id": threadB,
+            "x-t3-caller-project-id": "other-project",
+            "x-t3-caller-run-id": "caller-supplied-run",
+          },
+        });
+      assert.strictEqual((yield* invoke()).status, 200);
+      assert.include(upstream.hits[0]?.headers ?? {}, {
+        authorization: `Bearer ${adminToken}`,
+        "x-studio-gateway-source": "t3-mcp-gateway",
+        "x-studio-agent-id": "aihot-curator",
+        "x-t3-caller-thread-id": threadA,
+        "x-t3-caller-project-id": projectId,
+        "x-t3-caller-run-id": "studio-run-1",
+      });
+
+      ordinal = 2;
+      assert.strictEqual((yield* invoke()).status, 403);
+      assert.isUndefined(upstream.hits[1]?.headers["x-t3-caller-run-id"]);
+      ordinal = undefined;
+      assert.strictEqual((yield* invoke()).status, 403);
+      assert.isUndefined(upstream.hits[2]?.headers["x-t3-caller-run-id"]);
+
+      ordinal = 1;
+      yield* settings.updateProjectMcpServer(projectId, "studio-core", {
+        enabled: false,
+        transport: server.transport,
+      });
+      assert.strictEqual((yield* invoke()).status, 404);
+      yield* settings.updateProjectMcpServer(projectId, "studio-core", null);
+      assert.strictEqual((yield* invoke()).status, 404);
+      yield* settings.updateProjectMcpServer(projectId, "studio-core", {
+        enabled: true,
+        transport: { type: "http", url: `${upstream.base}/v1/mcp`, headers: [] },
+      });
+      assert.strictEqual((yield* invoke()).status, 404);
+      assert.lengthOf(upstream.hits, 3);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 it.live("refuses every request it can't tie to the routed session and current settings", () =>

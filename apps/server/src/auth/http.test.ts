@@ -1,6 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off - Uses real loopback sockets and a WHATWG stream reader.
+import * as NodeHttp from "node:http";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthAdministrativeClientScopes,
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
@@ -9,6 +14,7 @@ import {
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,6 +25,8 @@ import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -26,8 +34,10 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as SessionStore from "./SessionStore.ts";
 import * as AuthHttp from "./http.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { layerStudioProxyRoutes } from "../studioProxyRoute.ts";
 
 const DEV_TOKEN = "reusable-dev-auth-token-that-is-long-enough";
 class AuthTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.auth) {}
@@ -73,6 +83,12 @@ const postJson = (path: string, body: unknown, headers?: Readonly<Record<string,
     headers: { "content-type": "application/json", ...headers },
     body: encodeJson(body),
   });
+
+const configureStudioUpstream = (url: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => vi.stubEnv("T3_STUDIO_UPSTREAM_URL", url)),
+    () => Effect.sync(() => vi.unstubAllEnvs()),
+  );
 
 it.effect("sets the selected browser session cookies through the HTTP route", () =>
   Effect.gen(function* () {
@@ -171,6 +187,270 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+// The real outer authenticator dispatches Studio rewrites only after the Studio scopes.
+it.live("WB-10 rejects restricted Studio session writes before reaching a downstream socket", () =>
+  Effect.gen(function* () {
+    yield* configureStudioUpstream("http://127.0.0.1:1");
+    const requestContext = yield* Layer.build(
+      ServerSecretStore.layer.pipe(Layer.provide(layerConfig)),
+    );
+    const mounted = layerStudioProxyRoutes.pipe(
+      Layer.provideMerge(layerRoutes),
+      Layer.provide(ServerSecretStore.layer),
+      Layer.provide(layerConfig),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(mounted, { disableLogger: true })),
+      (server) =>
+        Effect.promise(async () => {
+          const boot = await server.handler(
+            postJson("/api/auth/browser-session", { credential: DEV_TOKEN }),
+            requestContext,
+          );
+          const cookie =
+            boot.headers
+              .getSetCookie()
+              .find((value) => value.startsWith("t3_dev_session_"))
+              ?.split(";", 1)[0] ?? "";
+          expect(cookie.length).toBeGreaterThan(0);
+          const limited = await server.handler(
+            postJson("/api/auth/pairing-token", { scopes: ["orchestration:read"] }, { cookie }),
+            requestContext,
+          );
+          expect(limited.status).toBe(200);
+          const grant = (await limited.json()) as { credential: string };
+          const paired = await server.handler(
+            postJson("/api/auth/browser-session", { credential: grant.credential }),
+            requestContext,
+          );
+          const readOnlyCookie =
+            paired.headers
+              .getSetCookie()
+              .find((value) => value.startsWith("t3_session_"))
+              ?.split(";", 1)[0] ?? "";
+          expect(readOnlyCookie.length).toBeGreaterThan(0);
+
+          const probe = (headers: Record<string, string>) =>
+            server.handler(
+              new Request("http://127.0.0.1/api/studio/session-probe", { headers }),
+              requestContext,
+            );
+          expect((await probe({})).status).toBe(401);
+          expect((await probe({ cookie: readOnlyCookie })).status).toBe(200);
+          expect((await probe({ cookie })).status).toBe(200);
+
+          const unlock = (headers: Record<string, string>) =>
+            server.handler(
+              postJson("/api/studio/local-unlock", {}, { host: "127.0.0.1", ...headers }),
+              requestContext,
+            );
+          expect(
+            (await unlock({ cookie: readOnlyCookie, origin: "http://127.0.0.1" })).status,
+          ).toBe(403);
+          expect((await unlock({ cookie })).status).toBe(403);
+          expect((await unlock({ cookie, origin: "https://cross-origin.invalid" })).status).toBe(
+            403,
+          );
+        }),
+      (server) => Effect.promise(server.dispose),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live(
+  "WB-10–14 and WB-19: native Studio proxy preserves the wire contract and revokes live SSE",
+  () =>
+    Effect.gen(function* () {
+      const hits: Array<{ path: string | undefined; headers: NodeHttp.IncomingHttpHeaders }> = [];
+      const firstFrame = 'id: 1\r\ndata: {"event":"工作台"}\r\n\r\n';
+      const stream = Promise.withResolvers<NodeHttp.ServerResponse>();
+      let streamClosed = Promise.withResolvers<void>();
+      let upstreamStreams = 0;
+      const upstream = yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<{ server: NodeHttp.Server; port: number }>((resolve, reject) => {
+              const server = NodeHttp.createServer((request, response) => {
+                hits.push({ path: request.url, headers: request.headers });
+                if (request.url === "/v1/workbench/redirect") {
+                  response.writeHead(302, { location: "/v1/workbench/another-resource" }).end();
+                } else if (request.url === "/v1/workbench/events") {
+                  upstreamStreams += 1;
+                  const closed = streamClosed;
+                  response.once("close", () => {
+                    upstreamStreams -= 1;
+                    closed.resolve();
+                  });
+                  response.writeHead(200, { "content-type": "text/event-stream" });
+                  response.write(firstFrame.slice(0, -3));
+                  setImmediate(() => response.write(firstFrame.slice(-3)));
+                  stream.resolve(response);
+                } else {
+                  response.writeHead(200, {
+                    "content-type": "application/json",
+                    "set-cookie": "private=fixture",
+                  });
+                  response.end("{}");
+                }
+              });
+              server.once("error", reject);
+              server.listen(0, "127.0.0.1", () => {
+                const address = server.address();
+                if (address && typeof address !== "string") resolve({ server, port: address.port });
+                else reject(new Error("No Studio fixture listening port"));
+              });
+            }),
+        ),
+        ({ server }) =>
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                server.close(() => resolve());
+                server.closeAllConnections();
+              }),
+          ),
+      );
+      yield* configureStudioUpstream(`http://127.0.0.1:${upstream.port}`);
+      const authServices = yield* Layer.build(
+        layerEnvironmentAuth.pipe(
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      );
+      const sessionStore = Context.get(authServices, SessionStore.SessionStore);
+      const frameWaiting = Promise.withResolvers<void>();
+      const releaseFrame = Promise.withResolvers<void>();
+      let pauseNextFrame = false;
+      let revocationCommitted = false;
+      let writesAfterRevocation = 0;
+      const guardedStore: SessionStore.SessionStore["Service"] = {
+        ...sessionStore,
+        writeActiveFrame: (id, expiresAt, write) => {
+          const guarded = sessionStore.writeActiveFrame(id, expiresAt, () => {
+            if (revocationCommitted) writesAfterRevocation += 1;
+            return write();
+          });
+          if (!pauseNextFrame) return guarded;
+          pauseNextFrame = false;
+          frameWaiting.resolve();
+          return Effect.promise(() => releaseFrame.promise).pipe(Effect.andThen(guarded));
+        },
+      };
+      const mounted = layerStudioProxyRoutes.pipe(
+        Layer.provide(
+          Layer.succeedContext(Context.add(authServices, SessionStore.SessionStore, guardedStore)),
+        ),
+      );
+      const services = yield* Layer.build(
+        HttpRouter.serve(mounted, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.provideMerge(NodeHttpServer.layerTest),
+        ),
+      );
+      const address = Context.get(services, HttpServer.HttpServer).address;
+      if (address._tag !== "InetAddressV4") throw new Error("No T3 fixture IPv4 port");
+      const session = yield* sessionStore.issue({
+        method: "bearer-access-token",
+        ttl: Duration.days(90),
+      });
+      const mcpSession = yield* sessionStore.issue({
+        method: "bearer-access-token",
+        subject: "mcp-client",
+        scopes: AuthAdministrativeClientScopes,
+      });
+      const ticket = "b".repeat(64);
+      const headers = { authorization: `Bearer ${session.token}`, "x-studio-session": ticket };
+      const fetchProxy = (path: string, outgoing: Record<string, string> = headers) =>
+        fetch(`http://127.0.0.1:${address.port}/api/studio${path}`, {
+          headers: outgoing,
+          signal: AbortSignal.timeout(5_000),
+        });
+
+      yield* Effect.promise(async () => {
+        const probe = await fetchProxy("/session-probe", {
+          authorization: `Bearer ${mcpSession.token}`,
+        });
+        expect(probe.status).toBe(401);
+        expect(hits).toHaveLength(0);
+        const response = await fetchProxy("/v1/workbench/Bot%3f%23%41?filter=Studio", {
+          ...headers,
+          cookie: "unused=outer-cookie",
+          forwarded: "proto=https",
+          dpop: "unused-proof",
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("set-cookie")).toBeNull();
+        const hit = hits[0];
+        expect(hit?.path).toBe("/v1/workbench/Bot%3F%23A?filter=Studio");
+        expect(hit?.headers).toMatchObject({
+          host: `127.0.0.1:${upstream.port}`,
+          "x-studio-session": ticket,
+        });
+        for (const header of ["authorization", "cookie", "forwarded", "dpop"]) {
+          expect(hit?.headers[header]).toBeUndefined();
+        }
+        const redirect = await fetchProxy("/v1/workbench/redirect");
+        expect(redirect.status).toBe(502);
+        expect(redirect.headers.get("location")).toBeNull();
+        expect(hits).toHaveLength(2);
+      });
+
+      const reader = yield* Effect.promise(async () => {
+        const response = await fetchProxy("/v1/workbench/events", {
+          ...headers,
+          accept: "text/event-stream",
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe("text/event-stream");
+        if (!response.body) throw new Error("No Studio SSE body");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let first = "";
+        while (!first.endsWith("\r\n\r\n")) {
+          const chunk = await reader.read();
+          if (chunk.done) throw new Error("Studio SSE closed before its first frame");
+          first += decoder.decode(chunk.value, { stream: true });
+        }
+        expect(first).toBe(firstFrame);
+        return reader;
+      });
+      yield* Effect.promise(async () => {
+        const response = await stream.promise;
+        expect(response.destroyed).toBe(false);
+        pauseNextFrame = true;
+        response.write("id: 2\r\ndata: private-pending-frame\r\n\r\n");
+        await frameWaiting.promise;
+      });
+      expect(yield* sessionStore.revoke(session.sessionId)).toBe(true);
+      revocationCommitted = true;
+      releaseFrame.resolve();
+      yield* Effect.promise(async () => {
+        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        await streamClosed.promise;
+        expect(upstreamStreams).toBe(0);
+        expect(writesAfterRevocation).toBe(0);
+        expect((await fetchProxy("/v1/workbench/events")).status).toBe(401);
+        expect(hits).toHaveLength(3);
+      });
+
+      const readerSession = yield* sessionStore.issue({ method: "bearer-access-token" });
+      yield* Effect.promise(async () => {
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          streamClosed = Promise.withResolvers<void>();
+          const response = await fetchProxy("/v1/workbench/events", {
+            ...headers,
+            authorization: `Bearer ${readerSession.token}`,
+            accept: "text/event-stream",
+          });
+          expect(response.status).toBe(200);
+          if (!response.body) throw new Error("No Studio SSE body");
+          await response.body.cancel();
+          await streamClosed.promise;
+          expect(upstreamStreams).toBe(0);
+        }
+      });
+    }).pipe(Effect.timeout("15 seconds")),
 );
 
 // The web handler runs on its own runtime, so proofs need wall-clock time.

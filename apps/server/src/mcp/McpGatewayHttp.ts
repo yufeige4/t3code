@@ -26,6 +26,11 @@ import * as McpGateway from "./McpGateway.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
 import * as McpSignInNotices from "./McpSignInNotices.ts";
+import {
+  configuredStudioToken,
+  configuredStudioUpstream,
+  studioManagedAgent,
+} from "../studioBridgeConfig.ts";
 
 /** JSON-RPC requests are small; a body past this is not one an MCP client sends. */
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
@@ -94,6 +99,7 @@ const makeHandler = Effect.gen(function* () {
   const oauth = yield* McpClientOAuth.McpClientOAuth;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const client = yield* HttpClient.HttpClient;
+  const studioUpstream = configuredStudioUpstream();
 
   /**
    * Whether current settings still give the thread this server at the routed address. Routes are
@@ -105,6 +111,7 @@ const makeHandler = Effect.gen(function* () {
         yield* settings.getSettings,
         yield* projections.getThreadShell(threadId),
         upstream,
+        studioUpstream,
       );
     },
     (effect) => effect.pipe(Effect.orElseSucceed(() => false)),
@@ -157,6 +164,7 @@ const makeHandler = Effect.gen(function* () {
       return HttpServerResponse.empty({ status: 404 });
     }
     const { upstream } = route;
+    const studioAgent = studioManagedAgent(upstream.transport, studioUpstream);
 
     // An upstream session belongs to the credential it was created for; an unknown one is
     // answered as expired, so the agent starts its own.
@@ -183,16 +191,18 @@ const makeHandler = Effect.gen(function* () {
     }
     if (sessionId !== undefined) forwarded[SESSION_HEADER] = sessionId;
     // Header names are case-insensitive; the configured Authorization must not outlive the token.
-    const configured = Object.fromEntries(
-      Object.entries(mcpServerVariableRecord(upstream.transport.headers)).filter(
-        ([header]) => header.toLowerCase() !== "authorization",
-      ),
-    );
+    const configured = studioAgent
+      ? {}
+      : Object.fromEntries(
+          Object.entries(mcpServerVariableRecord(upstream.transport.headers)).filter(
+            ([header]) => header.toLowerCase() !== "authorization",
+          ),
+        );
     // Scoped to this request, so an agent that hangs up cancels the upstream call too.
     const http = HttpClient.withScope(client);
-    const send = (token: string) => {
+    const send = (token: string, trustedHeaders: Record<string, string> = {}) => {
       let outgoing = HttpClientRequest.make(method)(upstream.transport.url).pipe(
-        HttpClientRequest.setHeaders({ ...configured, ...forwarded }),
+        HttpClientRequest.setHeaders({ ...configured, ...forwarded, ...trustedHeaders }),
         HttpClientRequest.bearerToken(token),
       );
       if (body !== undefined) {
@@ -241,14 +251,40 @@ const makeHandler = Effect.gen(function* () {
         route.ended.pipe(Effect.as(undefined)),
       );
 
-    const token = yield* whileRouted(oauth.accessToken(upstream));
+    const token = yield* whileRouted(
+      studioAgent ? Effect.promise(configuredStudioToken) : oauth.accessToken(upstream),
+    );
     if (token === undefined) return revokedResponse;
-    if (token.value === undefined) return yield* signInRequired;
+    if (token.value === undefined)
+      return studioAgent
+        ? refuse(503, "STUDIO_UNLOCK_UNAVAILABLE", "The configured Studio token is unavailable.")
+        : yield* signInRequired;
+    const trusted =
+      studioAgent && studioUpstream
+        ? yield* Effect.gen(function* () {
+            const thread = yield* projections.getThreadShell(scope.thread.threadId);
+            if (!thread?.projectId) return undefined;
+            const { run } = yield* projections.getRunningTurnContext(scope.thread.threadId);
+            return {
+              host: studioUpstream.host,
+              "x-studio-gateway-source": "t3-mcp-gateway",
+              "x-studio-agent-id": studioAgent,
+              "x-t3-caller-thread-id": scope.thread.threadId,
+              "x-t3-caller-project-id": thread.projectId,
+              ...(run &&
+              run.ordinal === 1 &&
+              run.providerInstanceId === scope.thread.providerInstanceId
+                ? { "x-t3-caller-run-id": run.id }
+                : {}),
+            };
+          })
+        : {};
+    if (!trusted) return revokedResponse;
     if (!(yield* authorized)) return revokedResponse;
-    const sent = yield* whileRouted(send(token.value));
+    const sent = yield* whileRouted(send(token.value, trusted));
     if (sent === undefined) return revokedResponse;
     let response = sent.value;
-    if (response.status === 401) {
+    if (response.status === 401 && !studioAgent) {
       // The upstream may have revoked it early: refresh once, then ask for a new sign-in.
       const next = yield* whileRouted(oauth.accessToken(upstream, token.value));
       if (next === undefined) return revokedResponse;

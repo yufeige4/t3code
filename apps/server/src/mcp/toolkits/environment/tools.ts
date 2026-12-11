@@ -145,6 +145,9 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
     projectId: Schema.optional(ProjectId),
     name: McpServerName,
     server: Schema.NullOr(mcpServerFields(McpValueWrite)),
+    ifAbsentOrMatchingHeader: Schema.optional(
+      Schema.Struct({ name: Schema.String, value: Schema.String }),
+    ),
   }),
   success: Schema.Struct({
     servers: Schema.Record(McpServerName, mcpServerFields(McpValueRead)),

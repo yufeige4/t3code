@@ -21853,5 +21853,13 @@
   "b04d07a7e53f477b": "받아쓰기를 전사하는 OpenRouter 모델입니다.",
   "e7099a2abf7a2773": "tts 텍스트 음성 변환 소리 내어 읽기 음성 재생 Grok OpenRouter ElevenLabs",
   "9cbfb8fc9be6b579": ["풀 리퀘스트 ", ["references"], " 감시 중"],
-  "8aa9ad39cfb09049": "릴레이가 이 환경의 에이전트 활동 업데이트를 제한하고 있습니다."
+  "8aa9ad39cfb09049": "릴레이가 이 환경의 에이전트 활동 업데이트를 제한하고 있습니다.",
+  "2464b8ca1de79405": "봇",
+  "2e4763c9f2b616c0": "Studio 세션 확인 중…",
+  "5f9067b32ec28468": "Studio를 열려면 T3 Code에 로그인하세요.",
+  "2e64f1702cbd0e08": "FlowEverything 열기",
+  "dabf9092afe64a5b": "FlowEverything 불러오는 중…",
+  "b9c23bd3592b1abb": "FlowEverything을 사용할 수 없습니다.",
+  "8b8d767a14d001d2": "데스크톱에서 FlowEverything을 여세요.",
+  "0e2af0aeae14341f": "FlowEverything"
 }

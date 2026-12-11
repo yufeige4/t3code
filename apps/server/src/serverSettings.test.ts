@@ -1541,6 +1541,50 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("WB-26 refuses to replace or remove an MCP entry after a user takes ownership", () =>
+    Effect.gen(function* () {
+      const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const project = ProjectId.make("studio-project");
+      const header = { name: "X-Studio-Managed-By", value: "personal-agent-studio" };
+      const manual = {
+        enabled: true,
+        transport: { type: "http" as const, url: "http://127.0.0.1:4555/mcp", headers: [] },
+      };
+      const studio = {
+        enabled: true,
+        transport: {
+          type: "http" as const,
+          url: "http://127.0.0.1:4000/v1/mcp",
+          headers: [{ ...header, sensitive: false }],
+        },
+      };
+      const configured = yield* serverSettings.updateProjectMcpServer(
+        project,
+        "studio-core",
+        studio,
+        { ifAbsentOrMatchingHeader: header },
+      );
+      assert.deepStrictEqual(
+        configured.projectSettingsOverrides[project]?.mcpServers?.["studio-core"],
+        studio,
+      );
+      yield* serverSettings.updateProjectMcpServer(project, "studio-core", manual);
+      for (const next of [studio, null]) {
+        const conflict = yield* Effect.flip(
+          serverSettings.updateProjectMcpServer(project, "studio-core", next, {
+            ifAbsentOrMatchingHeader: header,
+          }),
+        );
+        assert.equal(conflict._tag, "ProjectMcpServerOwnershipConflict");
+        const settings = yield* serverSettings.getSettings;
+        assert.deepStrictEqual(
+          settings.projectSettingsOverrides[project]?.mcpServers?.["studio-core"],
+          manual,
+        );
+      }
+    }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+  );
+
   it.effect(
     "reads MCP servers pasted into settings.json as written, showing their secrets redacted",
     () =>

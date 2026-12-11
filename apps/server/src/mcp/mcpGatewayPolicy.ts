@@ -3,6 +3,11 @@ import type { ServerSettings, ThreadToolOverrides, ProjectId } from "@t3tools/co
 import type { McpGatewayUpstream } from "./McpGateway.ts";
 import { REFERENCE } from "./mcpEnvironmentReferences.ts";
 import { resolveAgentTools } from "./resolveAgentTools.ts";
+import {
+  isStudioManagedTransport,
+  studioManagedAgent,
+  type StudioUpstream,
+} from "../studioBridgeConfig.ts";
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -61,12 +66,19 @@ export const gatewayStillAllows = (
     readonly toolOverrides?: ThreadToolOverrides | undefined;
   } | null,
   upstream: McpGatewayUpstream,
+  studio?: StudioUpstream,
 ): boolean => {
-  if (!settings.mcpGatewayEnabled || thread === null) return false;
+  if (thread === null) return false;
   const server = resolveAgentTools(settings, thread.projectId, thread.toolOverrides).servers.find(
     (candidate) => candidate.name === upstream.name,
   );
   if (server?.transport.type !== "http") return false;
+  const managed =
+    isStudioManagedTransport(server.transport) || isStudioManagedTransport(upstream.transport);
+  if (managed) {
+    const agent = studioManagedAgent(server.transport, studio);
+    if (!agent || agent !== studioManagedAgent(upstream.transport, studio)) return false;
+  } else if (!settings.mcpGatewayEnabled) return false;
   // The whole effective configuration, secrets included: a rotated or removed header or client
   // secret ends the route just as a new address does, so a route never outlives its credentials.
   // Routes hold the expanded config sessions use; settings keep the `${NAME}` references.

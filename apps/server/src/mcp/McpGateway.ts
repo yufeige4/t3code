@@ -18,6 +18,11 @@ import * as McpClientOAuth from "./McpClientOAuth.ts";
 import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
 import { agentTools } from "./resolveAgentTools.ts";
+import {
+  configuredStudioUpstream,
+  isStudioManagedTransport,
+  studioManagedAgent,
+} from "../studioBridgeConfig.ts";
 
 export const MCP_GATEWAY_PATH_PREFIX = "/mcp/up/";
 
@@ -120,6 +125,7 @@ const withoutConfiguredSecret = (server: ResolvedMcpServer): ResolvedMcpServer =
 const make = Effect.gen(function* () {
   const oauth = yield* McpClientOAuth.McpClientOAuth;
   const bindings = yield* Ref.make(new Map<ThreadId, ThreadBinding>());
+  const studioUpstream = configuredStudioUpstream();
   const policyEpoch = yield* Ref.make(yield* Deferred.make<void>());
   const serverEpochs = yield* Ref.make(new Map<string, Deferred.Deferred<void>>());
   const serverEpoch = Effect.fnUntraced(function* (name: string) {
@@ -152,7 +158,10 @@ const make = Effect.gen(function* () {
     );
 
   const route = Effect.fn("McpGateway.route")(function* (input: McpGatewayRouteInput) {
-    if (!input.enabled) {
+    if (
+      !input.enabled &&
+      !input.tools.servers.some((server) => isStudioManagedTransport(server.transport))
+    ) {
       yield* removeWhere((threadId) => threadId === input.threadId);
       return input.tools;
     }
@@ -160,13 +169,23 @@ const make = Effect.gen(function* () {
     const routed = new Set<string>();
     const servers: Array<ResolvedMcpServer> = [];
     for (const server of input.tools.servers) {
-      const upstream = asUpstream(server);
+      const managed = isStudioManagedTransport(server.transport);
+      const studioAgent = studioManagedAgent(server.transport, studioUpstream);
+      if (managed && !studioAgent) continue;
+      if (!managed && !input.enabled) {
+        servers.push(server);
+        continue;
+      }
+      const upstream =
+        studioAgent && server.transport.type === "http"
+          ? { name: server.name, transport: server.transport }
+          : asUpstream(server);
       if (upstream === undefined) {
         servers.push(withoutConfiguredSecret(server));
         continue;
       }
       candidates.set(server.name, upstream);
-      if (!(yield* oauth.holdsToken(server))) {
+      if (!studioAgent && !(yield* oauth.holdsToken(server))) {
         servers.push(withoutConfiguredSecret(server));
         continue;
       }

@@ -22744,5 +22744,13 @@
   "b04d07a7e53f477b": "The OpenRouter model that transcribes your dictation.",
   "e7099a2abf7a2773": "tts text to speech speak read aloud Grok OpenRouter ElevenLabs voice playback",
   "9cbfb8fc9be6b579": ["Watching pull requests ", ["references"]],
-  "8aa9ad39cfb09049": "Relay is limiting agent activity updates from this environment."
+  "8aa9ad39cfb09049": "Relay is limiting agent activity updates from this environment.",
+  "2464b8ca1de79405": "Bots",
+  "2e4763c9f2b616c0": "Checking your Studio session…",
+  "5f9067b32ec28468": "Sign in to T3 Code to open Studio.",
+  "2e64f1702cbd0e08": "Open FlowEverything",
+  "dabf9092afe64a5b": "Loading FlowEverything…",
+  "b9c23bd3592b1abb": "FlowEverything is unavailable.",
+  "8b8d767a14d001d2": "Open FlowEverything on the desktop.",
+  "0e2af0aeae14341f": "FlowEverything"
 }

@@ -1,5 +1,6 @@
 import {
   AuthSessionId,
+  AuthOrchestrationReadScope,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
@@ -10,6 +11,7 @@ import {
   RuntimeMode,
   type ServerAuthSessionMethod,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -19,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 
@@ -470,6 +473,12 @@ export class SessionStore extends Context.Service<
       sessionId: AuthSessionId,
       proofKeyThumbprint?: string,
     ) => Effect.Effect<void, SessionCredentialVerificationError>;
+    /** Check the live session and write one frame while revocation shares the same lock. */
+    readonly writeActiveFrame: (
+      sessionId: AuthSessionId,
+      expiresAt: DateTime.DateTime | undefined,
+      write: () => boolean,
+    ) => Effect.Effect<boolean | undefined, SessionCredentialVerificationError>;
     readonly revoke: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
@@ -561,6 +570,12 @@ const make = Effect.gen(function* () {
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const authSessions = yield* AuthSessions.AuthSessionRepository;
+  const sessionWrites = yield* KeyedLock.make<AuthSessionId>();
+  // Bulk revocations select their affected rows at commit time, so they take every permit.
+  const sessionWritePermits = 1024;
+  const writeBarrier = yield* Semaphore.make(sessionWritePermits);
+  const withSessionWrite = <A, E, R>(id: AuthSessionId, effect: Effect.Effect<A, E, R>) =>
+    writeBarrier.withPermit(sessionWrites.withLock(id, effect));
   const signer = yield* PayloadSigner.fromSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32),
   );
@@ -774,13 +789,15 @@ const make = Effect.gen(function* () {
       } satisfies AuthSessions.CreateAuthSessionInput;
       const replacedSessionIds = yield* (
         input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
-          ? authSessions.createReplacingActive({
-              session: sessionRecord,
-              revokedAt: issuedAt,
-              ...(input.replaceSessionId !== undefined
-                ? { replaceSessionId: input.replaceSessionId }
-                : {}),
-            })
+          ? writeBarrier.withPermits(sessionWritePermits)(
+              authSessions.createReplacingActive({
+                session: sessionRecord,
+                revokedAt: issuedAt,
+                ...(input.replaceSessionId !== undefined
+                  ? { replaceSessionId: input.replaceSessionId }
+                  : {}),
+              }),
+            )
           : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
       if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
@@ -1184,12 +1201,15 @@ const make = Effect.gen(function* () {
   const revoke: SessionStore["Service"]["revoke"] = Effect.fn("SessionStore.revoke")(
     function* (sessionId) {
       const revokedAt = yield* DateTime.now;
-      const revoked = yield* authSessions
-        .revoke({
-          sessionId,
-          revokedAt,
-        })
-        .pipe(Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause })));
+      const revoked = yield* withSessionWrite(
+        sessionId,
+        authSessions
+          .revoke({
+            sessionId,
+            revokedAt,
+          })
+          .pipe(Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause }))),
+      );
       if (revoked) {
         yield* Ref.update(connectedSessionsRef, (current) => {
           const next = new Map(current);
@@ -1211,9 +1231,13 @@ const make = Effect.gen(function* () {
     "SessionStore.revokeByProofKey",
   )(function* (proofKeyThumbprint) {
     const revokedAt = yield* DateTime.now;
-    const revokedSessionIds = yield* authSessions
-      .revokeByProofKey({ proofKeyThumbprint, revokedAt })
-      .pipe(Effect.mapError((cause) => new ProofKeySessionsError({ operation: "revoke", cause })));
+    const revokedSessionIds = yield* writeBarrier.withPermits(sessionWritePermits)(
+      authSessions
+        .revokeByProofKey({ proofKeyThumbprint, revokedAt })
+        .pipe(
+          Effect.mapError((cause) => new ProofKeySessionsError({ operation: "revoke", cause })),
+        ),
+    );
     yield* Ref.update(connectedSessionsRef, (current) => {
       const next = new Map(current);
       for (const revokedSessionId of revokedSessionIds) next.delete(revokedSessionId);
@@ -1227,16 +1251,18 @@ const make = Effect.gen(function* () {
     "SessionStore.revokeAllExcept",
   )(function* (sessionId) {
     const revokedAt = yield* DateTime.now;
-    const revokedSessionIds = yield* authSessions
-      .revokeAllExcept({
-        currentSessionId: sessionId,
-        revokedAt,
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) => new OtherSessionsRevocationError({ currentSessionId: sessionId, cause }),
+    const revokedSessionIds = yield* writeBarrier.withPermits(sessionWritePermits)(
+      authSessions
+        .revokeAllExcept({
+          currentSessionId: sessionId,
+          revokedAt,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) => new OtherSessionsRevocationError({ currentSessionId: sessionId, cause }),
+          ),
         ),
-      );
+    );
     if (revokedSessionIds.length > 0) {
       yield* Ref.update(connectedSessionsRef, (current) => {
         const next = new Map(current);
@@ -1307,7 +1333,10 @@ const make = Effect.gen(function* () {
           const now = yield* DateTime.now;
           const remaining = current.expiresAt.epochMilliseconds - now.epochMilliseconds;
           if (remaining > 0) {
-            yield* Effect.raceFirst(nextRemoval, Effect.sleep(Duration.millis(remaining)));
+            yield* Effect.raceFirst(
+              nextRemoval,
+              Effect.sleep(Duration.millis(Math.min(remaining, 0x7fffffff))),
+            );
             continue;
           }
           // A renewal can land between the read above and the clock sample.
@@ -1338,6 +1367,34 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const writeActiveFrame: SessionStore["Service"]["writeActiveFrame"] = (
+    sessionId,
+    expiresAt,
+    write,
+  ) =>
+    withSessionWrite(
+      sessionId,
+      Effect.gen(function* () {
+        const row = yield* authSessions
+          .getById({ sessionId })
+          .pipe(
+            Effect.mapError(
+              (cause) => new SessionCredentialVerificationError({ sessionId, cause }),
+            ),
+          );
+        const now = (yield* DateTime.now).epochMilliseconds;
+        if (
+          Option.isNone(row) ||
+          row.value.revokedAt !== null ||
+          row.value.expiresAt.epochMilliseconds <= now ||
+          (expiresAt !== undefined && expiresAt.epochMilliseconds <= now) ||
+          !row.value.scopes.includes(AuthOrchestrationReadScope)
+        )
+          return undefined;
+        return write();
+      }),
+    );
+
   return SessionStore.of({
     cookieName,
     legacyCookieName,
@@ -1349,6 +1406,7 @@ const make = Effect.gen(function* () {
     verifyWebSocketToken,
     listActive,
     awaitInvalidation,
+    writeActiveFrame,
     get streamChanges() {
       return Stream.fromPubSub(changesPubSub);
     },
