@@ -2,6 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeTimers from "node:timers";
 
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -171,10 +172,45 @@ const olderBootServiceHome = Effect.fn("olderBootServiceHome")(
 
 const ownershipLockPath = (stateDir: string) => NodePath.join(stateDir, "server-owner.sqlite");
 
+// Windows can keep a terminated process's file handles alive while a filesystem
+// driver drains I/O. Close SQLite synchronously at exit, never on a live signal.
+function guardConsoleShutdown(db: NodeSqlite.DatabaseSync) {
+  let timer: NodeJS.Timeout | undefined;
+  const close = () => {
+    if (db.isOpen) db.close();
+  };
+  const deadline = (ms: number) =>
+    // @effect-diagnostics-next-line globalTimers:off -- this deadline must survive teardown of the Effect runtime.
+    NodeTimers.setTimeout(() => process.exit(130), ms).unref();
+  const interrupt = () => {
+    timer ??= deadline(15_000);
+  };
+  const requestShutdown = () => {
+    process.emit("SIGINT", "SIGINT");
+  };
+  const hangup = () => {
+    // Closing a console gives the process only a few seconds before Windows kills it.
+    NodeTimers.clearTimeout(timer);
+    timer = deadline(2_000);
+    requestShutdown();
+  };
+  process.on("exit", close);
+  process.on("SIGINT", interrupt);
+  process.on("SIGHUP", hangup);
+  process.on("SIGBREAK", requestShutdown);
+  return () => {
+    NodeTimers.clearTimeout(timer);
+    process.off("exit", close);
+    process.off("SIGINT", interrupt);
+    process.off("SIGHUP", hangup);
+    process.off("SIGBREAK", requestShutdown);
+  };
+}
+
 /**
  * The lock is an exclusive transaction on `server-owner.sqlite`, which never
- * holds data and must never be unlinked: the OS releases it when the process
- * exits, even on SIGKILL, so a crashed owner never blocks the next start.
+ * holds data and must never be unlinked. Forced termination can delay OS
+ * handle cleanup until outstanding filesystem requests complete.
  */
 const openOwnershipLock = (stateDir: string) =>
   Effect.try({
@@ -243,16 +279,29 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
     .uuidV4()
     .pipe(Effect.mapError((cause) => new ServerOwnershipError({ stateDir, cause })));
   const lockPath = ownershipLockPath(stateDir);
-  const lock = yield* Effect.acquireRelease(openOwnershipLock(stateDir), ({ db }) =>
-    readPersistedServerRuntimeState(statePath).pipe(
-      Effect.flatMap((state) =>
-        Option.isSome(state) && state.value.ownerId === ownerId
-          ? clearPersistedServerRuntimeState(statePath)
-          : Effect.void,
-      ),
-      Effect.ignore({ log: true }),
-      Effect.ensuring(Effect.sync(() => db.close())),
+  const windows = yield* HostProcess.isWindows;
+  const lock = yield* Effect.acquireRelease(
+    openOwnershipLock(stateDir).pipe(
+      Effect.map((held) => ({
+        ...held,
+        unguard: windows ? guardConsoleShutdown(held.db) : undefined,
+      })),
     ),
+    ({ db, unguard }) =>
+      readPersistedServerRuntimeState(statePath).pipe(
+        Effect.flatMap((state) =>
+          Option.isSome(state) && state.value.ownerId === ownerId
+            ? clearPersistedServerRuntimeState(statePath)
+            : Effect.void,
+        ),
+        Effect.ignore({ log: true }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            unguard?.();
+            db.close();
+          }),
+        ),
+      ),
   );
 
   const previous = yield* readPersistedServerRuntimeState(statePath).pipe(

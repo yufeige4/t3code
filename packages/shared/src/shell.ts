@@ -19,7 +19,6 @@ import { routineSpan } from "./observability.ts";
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
 const WINDOWS_PATH_DELIMITER = ";";
 const POSIX_PATH_DELIMITER = ":";
-const WINDOWS_SHELL_CANDIDATES = ["pwsh.exe", "powershell.exe"] as const;
 const WINDOWS_SHELL_PROBE_TIMEOUT_MS = 5000;
 // A shell stuck in the kernel survives the kill and holds stdout, so execFile's callback never fires.
 const WINDOWS_SHELL_PROBE_DEADLINE = Duration.millis(WINDOWS_SHELL_PROBE_TIMEOUT_MS + 1000);
@@ -510,7 +509,12 @@ export const readEnvironmentFromWindowsShell = Effect.fn("shell.readEnvironmentF
       "-Command",
       command,
     ];
-    for (const shell of WINDOWS_SHELL_CANDIDATES) {
+    // The WindowsApps pwsh alias can block inside process creation, before the
+    // timeout can run. PATH needs no profile, but a profile probe needs pwsh first.
+    const shells = options.loadProfile
+      ? ["pwsh.exe", "powershell.exe"]
+      : ["powershell.exe", "pwsh.exe"];
+    for (const shell of shells) {
       const output = yield* execFile(shell, args, {
         encoding: "utf8",
         timeout: WINDOWS_SHELL_PROBE_TIMEOUT_MS,

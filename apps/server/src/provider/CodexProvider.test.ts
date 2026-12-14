@@ -1,4 +1,7 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { CodexSettings } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -13,11 +16,14 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import {
   applyPreferredCodexDefaultModel,
+  checkCodexProviderStatus,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   makeCodexSkillsProbe,
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
+
+const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
 
 function makeFakeCodexAppServers() {
   const helpers: Array<{
@@ -44,6 +50,7 @@ function makeFakeCodexAppServers() {
       yield* Effect.addFinalizer(() => Effect.sync(() => (helper.closed = true)));
       const respond = (id: unknown, result: unknown) =>
         Queue.offer(output, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
+      const discovery = new Map<string, number>();
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(900_000_000 + helpers.length),
         exitCode: Deferred.await(exited),
@@ -63,6 +70,21 @@ function makeFakeCodexAppServers() {
                 readonly params?: { readonly cwds: ReadonlyArray<string> };
               };
               if (frame.id === undefined) return Effect.void;
+              if (frame.method === "account/read" || frame.method === "model/list") {
+                // Neither answer is available until both requests are in flight.
+                discovery.set(frame.method, frame.id);
+                if (discovery.size < 2) return Effect.void;
+                return respond(discovery.get("account/read"), {
+                  account: { type: "apiKey" },
+                  requiresOpenaiAuth: true,
+                }).pipe(
+                  Effect.andThen(
+                    respond(discovery.get("model/list"), { data: [], nextCursor: null }),
+                  ),
+                );
+              }
+              if (frame.method === "config/read")
+                return respond(frame.id, { config: {}, origins: {} });
               if (frame.method === "initialize") {
                 return respond(frame.id, {
                   codexHome: "/codex-home",
@@ -101,6 +123,18 @@ function makeFakeCodexAppServers() {
   );
   return { helpers, spawner };
 }
+
+it.effect("loads the Codex catalog while account discovery is still pending", () =>
+  Effect.gen(function* () {
+    const { spawner } = makeFakeCodexAppServers();
+    const result = yield* checkCodexProviderStatus(defaultCodexSettings).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(NodeServices.layer),
+    );
+    assert.equal(result.status, "ready", result.message);
+  }),
+);
 
 it.effect("reuses one Codex skills helper per launch until it idles out", () =>
   Effect.gen(function* () {

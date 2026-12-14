@@ -163,6 +163,26 @@ describe("server ownership", () => {
     }).pipe(Effect.provide(layerOwnership)),
   );
 
+  it.effect("holds the Windows lock through shutdown and unregisters exit cleanup on release", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-owner-exit-" });
+      const statePath = path.join(root, "server-runtime.json");
+      const before = process.listeners("exit");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* ServerOwnership.acquireServerOwnership(statePath);
+          const added = process.listeners("exit").filter((listener) => !before.includes(listener));
+          assert.lengthOf(added, 1);
+          assert.isTrue(ServerOwnership.isServerOwnershipHeld(statePath));
+        }),
+      );
+      assert.deepEqual(process.listeners("exit"), before);
+      assert.isFalse(ServerOwnership.isServerOwnershipHeld(statePath));
+    }).pipe(Effect.provideService(HostProcess.Platform, "win32"), Effect.provide(layerOwnership)),
+  );
+
   it.effect("refuses a second owner without touching its record, then allows a restart", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

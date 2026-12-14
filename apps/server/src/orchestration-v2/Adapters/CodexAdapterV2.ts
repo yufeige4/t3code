@@ -2583,18 +2583,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         >();
         // `codex resume` and the Codex app list the native name. A failed rename, including on a
         // Codex without thread/name/set, is forgotten so the next turn sends it again.
-        const appliedThreadNames = new Map<string, string>();
+        const appliedThreadNames = new Map<string, { readonly name: string }>();
         const applyThreadName = Effect.fn("CodexAdapterV2.applyThreadName")(function* (
           threadId: string,
           name: string,
         ) {
-          if (appliedThreadNames.get(threadId) === name) return;
+          if (appliedThreadNames.get(threadId)?.name === name) return;
+          const pending = { name };
+          appliedThreadNames.set(threadId, pending);
           const renamed = yield* client
             .request("thread/name/set", { threadId, name })
             .pipe(Effect.timeout("10 seconds"), Effect.isSuccess);
-          if (renamed) appliedThreadNames.set(threadId, name);
-          else appliedThreadNames.delete(threadId);
+          if (!renamed && appliedThreadNames.get(threadId) === pending) {
+            appliedThreadNames.delete(threadId);
+          }
         });
+        // Send the title first, but never hold turn/start behind its acknowledgement.
+        const queueThreadName = (threadId: string, name: string) =>
+          applyThreadName(threadId, name).pipe(Effect.forkIn(scope, { startImmediately: true }));
         /** Bind answers to the request's approval set so mode changes invalidate late answers. */
         const endSessionApprovalsOnModeChange = (context: ActiveCodexTurnContext) => {
           const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
@@ -8554,7 +8560,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           };
           goalActivations.set(threadId, activation);
           yield* Effect.gen(function* () {
-            yield* applyThreadName(threadId, turnInput.appThread.title);
+            yield* queueThreadName(threadId, turnInput.appThread.title);
             yield* startNativeTurn(turnInput, yield* codexInput);
             if (activation.stopped) return;
             // A blocked update can land while the first turn starts; do not force active.
@@ -9121,7 +9127,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
-                yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
+                yield* queueThreadName(nativeThreadId, turnInput.appThread.title);
               }
               yield* startNativeTurn(
                 turnInput,

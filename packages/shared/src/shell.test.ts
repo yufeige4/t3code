@@ -122,7 +122,7 @@ describe("mergePathEntries", () => {
 });
 
 describe("readEnvironmentFromWindowsShell", () => {
-  effectIt.effect("extracts environment variables from a PowerShell command", () =>
+  effectIt.effect("reads PATH without launching the WindowsApps pwsh alias first", () =>
     Effect.gen(function* () {
       const execFile = vi.fn<
         (
@@ -143,7 +143,7 @@ describe("readEnvironmentFromWindowsShell", () => {
         PATH: "C:\\Users\\testuser\\AppData\\Roaming\\npm",
       });
       expect(execFile).toHaveBeenCalledWith(
-        "pwsh.exe",
+        "powershell.exe",
         expect.arrayContaining(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]),
         { encoding: "utf8", timeout: 5000 },
       );
@@ -191,7 +191,7 @@ describe("readEnvironmentFromWindowsShell", () => {
       }),
   );
 
-  effectIt.effect("falls back to Windows PowerShell when pwsh.exe is unavailable", () =>
+  effectIt.effect("prefers pwsh profiles and falls back to Windows PowerShell", () =>
     Effect.gen(function* () {
       const execFile = vi.fn<
         (
@@ -207,12 +207,13 @@ describe("readEnvironmentFromWindowsShell", () => {
       });
 
       expect(
-        yield* readEnvironmentFromWindowsShell(["PATH"], {}, (...args) =>
+        yield* readEnvironmentFromWindowsShell(["PATH"], { loadProfile: true }, (...args) =>
           Effect.sync(() => Option.liftThrowable(execFile)(...args)),
         ),
       ).toEqual({
         PATH: "C:\\Tools",
       });
+      expect(execFile.mock.calls[0]?.[1]).not.toContain("-NoProfile");
       expect(execFile).toHaveBeenNthCalledWith(1, "pwsh.exe", expect.any(Array), {
         encoding: "utf8",
         timeout: 5000,

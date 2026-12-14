@@ -1413,11 +1413,7 @@ describe("CodexAdapterV2 session initialize", () => {
             params: { threadId: "turn-start-unanswered", name: CODEX_TEST_THREAD_TITLE },
           },
         } satisfies CodexReplay.CodexAppServerReplayEntry,
-        {
-          type: "emit_inbound",
-          label: "thread/name/set",
-          frame: { id: 3, result: {} },
-        } satisfies CodexReplay.CodexAppServerReplayEntry,
+        // Never acknowledge the title. config/read must still be sent before the clock advances.
         {
           type: "expect_outbound",
           label: "config/read",
