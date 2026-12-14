@@ -9,6 +9,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
+import * as Fiber from "effect/Fiber";
 
 import * as ServerConfig from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -78,6 +80,66 @@ const writeTextFile = Effect.fn("writeTextFile")(function* (
     .pipe(Effect.orDie);
   yield* fileSystem.writeFileString(absolutePath, contents).pipe(Effect.orDie);
 });
+
+it.effect("bounds native Windows file chip lookups across requests when a volume stalls", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* makeTempDir;
+    const info = yield* fs.stat(cwd);
+    const service = yield* WorkspaceFileSystem.make.pipe(
+      Effect.provideService(
+        FileSystem.FileSystem,
+        FileSystem.FileSystem.of({
+          ...fs,
+          stat: () => Effect.succeed(info),
+        }),
+      ),
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(Layer.merge(layerKnownWorkspacesTest, NodePath.layerWin32)),
+    );
+    const pending = Promise.withResolvers<void>();
+    const stalled: string[] = [];
+    const native = vi.mocked(NodeFSP.realpath);
+    const original = native.getMockImplementation()!;
+    native.mockImplementation(async (target) => {
+      const name = String(target);
+      if (/^e:/i.test(name)) {
+        stalled.push(name);
+        await pending.promise;
+      }
+      return name;
+    });
+    try {
+      const requests = yield* Effect.all(
+        [
+          service.getMetadata({ paths: ["E:/a.cpp", "e:/b.h", "E:/c.cpp", "E:/d.h"] }),
+          service.getMetadata({ paths: ["e:/next.cpp", "C:/local"] }),
+        ],
+        { concurrency: 2 },
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("3 seconds");
+      expect(stalled).toHaveLength(2);
+      expect(yield* Fiber.join(requests)).toEqual([
+        { entries: [null, null, null, null] },
+        { entries: [null, { kind: "directory" }] },
+      ]);
+      const waiting = yield* service
+        .readFile({ cwd: "E:/", relativePath: "other.cpp" })
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("11 seconds");
+      expect(yield* Fiber.join(waiting)).toMatchObject({ operation: "read" });
+      expect(stalled).toHaveLength(2);
+      pending.resolve();
+      expect((yield* service.getMetadata({ paths: ["E:/ready"] })).entries).toEqual([
+        { kind: "directory" },
+      ]);
+      expect(stalled).toHaveLength(3);
+    } finally {
+      pending.resolve();
+      native.mockImplementation(original);
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (it) => {
   describe("getMetadata", () => {
@@ -600,7 +662,9 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             "# Plan\n",
           );
           expect(yield* fileSystem.readFileString(path.join(cwd, "docs/README.md"))).toBe("new\n");
-          expect(yield* fileSystem.readLink(path.join(cwd, "README.md"))).toBe("docs/README.md");
+          expect(yield* fileSystem.readLink(path.join(cwd, "README.md"))).toBe(
+            path.join("docs", "README.md"),
+          );
           expect(yield* fileSystem.readFileString(path.join(cwd, "notes.md"))).toBe("notes\n");
           expect(yield* fileSystem.readFileString(path.join(cwd, "dotdot.md"))).toBe("dotdot\n");
         }),

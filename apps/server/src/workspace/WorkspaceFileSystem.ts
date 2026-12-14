@@ -16,9 +16,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 
@@ -175,6 +177,35 @@ export const make = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const windows = yield* HostProcess.isWindows;
+  const scope = yield* Effect.scope;
+  const volumes = new Map<string, Semaphore.Semaphore>();
+
+  // Native realpath and open can pin libuv workers on Windows virtual drives.
+  // Keep each slot until the underlying read finishes, even when its caller gives up.
+  const workspaceRead = Effect.fnUntraced(function* <A, E>(
+    target: string,
+    operation: Effect.Effect<A, E>,
+  ) {
+    const root = path.parse(path.resolve(target)).root.toLowerCase();
+    let permits = volumes.get(root);
+    if (!permits) {
+      permits = Semaphore.makeUnsafe(2);
+      volumes.set(root, permits);
+    }
+    const gate = permits;
+    return yield* Effect.uninterruptibleMask((restore) =>
+      restore(gate.take(1)).pipe(
+        Effect.andThen(
+          restore(operation).pipe(
+            Effect.ensuring(gate.release(1)),
+            Effect.forkIn(scope, { startImmediately: true }),
+          ),
+        ),
+        Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
+      ),
+    );
+  });
 
   const toHostPath = (requestedPath: string) =>
     toHostDrivePath(requestedPath).pipe(
@@ -189,6 +220,14 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
+    const lookup = readMetadata(expandedPath);
+    if (!windows) return yield* lookup;
+    return yield* workspaceRead(expandedPath, lookup).pipe(
+      Effect.timeoutOrElse({ duration: "2 seconds", orElse: () => Effect.succeed(null) }),
+    );
+  });
+
+  const readMetadata = Effect.fnUntraced(function* (expandedPath: string) {
     const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
     // Server state files answer like missing paths, as readFile refuses them.
     if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
@@ -225,7 +264,9 @@ export const make = Effect.gen(function* () {
     "WorkspaceFileSystem.getMetadata",
   )(function* (input) {
     const paths = [...new Set(input.paths)];
-    const entries = yield* Effect.forEach(paths, metadataForPath, { concurrency: 8 });
+    const entries = yield* Effect.forEach(paths, metadataForPath, {
+      concurrency: windows ? "unbounded" : 8,
+    });
     const byPath = new Map(paths.map((value, index) => [value, entries[index] ?? null]));
     return { entries: input.paths.map((value) => byPath.get(value) ?? null) };
   });
@@ -393,9 +434,7 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
-    "WorkspaceFileSystem.readFile",
-  )(function* (input) {
+  const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fnUntraced(function* (input) {
     const target = yield* resolveReadTarget(input);
     const absentResult = {
       relativePath: target.relativePath,
@@ -661,7 +700,30 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  return WorkspaceFileSystem.of({
+    getMetadata,
+    readFile: Effect.fn("WorkspaceFileSystem.readFile")(function* (input) {
+      if (!windows) return yield* readFile(input);
+      const target = path.resolve(input.cwd, yield* toHostPath(input.relativePath));
+      return yield* workspaceRead(target, readFile(input)).pipe(
+        Effect.timeoutOrElse({
+          duration: "10 seconds",
+          orElse: () =>
+            Effect.fail(
+              new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: target,
+                operationPath: target,
+                operation: "read",
+                cause: new Error("Windows workspace read timed out"),
+              }),
+            ),
+        }),
+      );
+    }),
+    writeFile,
+  });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);
