@@ -2113,7 +2113,7 @@ export const layerAppServerClientFactory: Layer.Layer<
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
         const scope = yield* Scope.Scope;
         const environment = {
-          ...codexAppServerEnvironment(input.environment),
+          ...(yield* codexAppServerEnvironment(input.environment)),
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
         const binaryPath = input.settings.binaryPath || "codex";

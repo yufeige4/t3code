@@ -13,10 +13,12 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
 import {
   applyPreferredCodexDefaultModel,
   checkCodexProviderStatus,
+  codexAppServerEnvironment,
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   makeCodexSkillsProbe,
@@ -24,6 +26,25 @@ import {
 } from "./CodexProvider.ts";
 
 const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
+
+it.effect("avoids Store shell aliases without overriding a native or configured PowerShell", () =>
+  Effect.gen(function* () {
+    const launch = (resolved: string | undefined, selected?: string) =>
+      codexAppServerEnvironment(selected ? { CODEX_POWERSHELL_PATH: selected } : {}).pipe(
+        Effect.provideService(SpawnExecutableResolution, () => Promise.resolve(resolved)),
+      );
+    const fallback = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const alias = "C:\\Users\\test\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe";
+    const native = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+    assert.equal((yield* launch(alias)).CODEX_POWERSHELL_PATH, fallback);
+    assert.equal((yield* launch(undefined)).CODEX_POWERSHELL_PATH, fallback);
+    assert.isUndefined((yield* launch(native)).CODEX_POWERSHELL_PATH);
+    assert.equal((yield* launch(alias, native)).CODEX_POWERSHELL_PATH, native);
+  }).pipe(
+    Effect.provideService(HostProcess.Platform, "win32"),
+    Effect.provideService(HostProcess.Environment, { SystemRoot: "C:\\Windows" }),
+  ),
+);
 
 function makeFakeCodexAppServers() {
   const helpers: Array<{

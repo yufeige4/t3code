@@ -58,6 +58,24 @@ layer("McpAppModelContext", (it) => {
       assert.deepEqual(yield* texts(threadId), ["kept"]);
       assert.deepEqual(yield* texts(forkId), ["from the fork", "inherited before the rollback"]);
 
+      // A scheduled fallback must not hide an ordinary first prompt on the fresh run.
+      const sql = yield* SqlClient.SqlClient;
+      yield* insertAppItem("item-fresh", "run-fresh", "completed");
+      yield* sql`UPDATE orchestration_v2_projection_runs
+        SET payload_json = '{"freshContext":true,"userMessageId":"steer"}'
+        WHERE run_id = 'run-fresh'`;
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES ('scheduled', ${threadId}, 'run-a', 1, 'user_message', 'completed', '2026-01-01',
+          '{"messageId":"steer","scheduledTaskId":"schedule"}')`;
+      assert.deepEqual(yield* texts(threadId), ["kept"]);
+      yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+        VALUES ('first', ${threadId}, 'run-fresh', 2, 'user_message', 'completed', '2026-01-01',
+          '{"messageId":"original"}')`;
+      assert.deepEqual(yield* texts(threadId), []);
+      yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-fresh'`;
+      assert.deepEqual(yield* texts(threadId), ["kept"]);
       yield* set(threadId, "item-kept", "");
       assert.deepEqual(yield* texts(threadId), []);
     }),

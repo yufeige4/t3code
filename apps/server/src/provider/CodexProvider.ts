@@ -36,6 +36,7 @@ import { PREFERRED_DEFAULT_CODEX_MODELS, ServerSettingsError } from "@t3tools/co
 
 import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import {
   codexAppServerArgs,
   codexUsesStrictConfig,
@@ -603,11 +604,23 @@ const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(functio
 });
 
 /** Set originator at spawn; the pre-initialize refresh otherwise overwrites shared cache with plain-CLI models. */
-export const codexAppServerEnvironment = (
+export const codexAppServerEnvironment = Effect.fn("codexAppServerEnvironment")(function* (
   environment: NodeJS.ProcessEnv | undefined,
-): NodeJS.ProcessEnv => ({
-  CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
-  ...environment,
+) {
+  const env: NodeJS.ProcessEnv = {
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: CODEX_CLIENT_NAME,
+    ...environment,
+  };
+  if (!(yield* HostProcess.isWindows)) return env;
+  const host = yield* HostProcess.Environment;
+  if (env.CODEX_POWERSHELL_PATH || host.CODEX_POWERSHELL_PATH) return env;
+  // A Store alias can stall CreateProcess before any tool timeout runs, blocking
+  // interrupt requests for every conversation on this shared app-server.
+  const { command } = yield* resolveSpawnCommand("pwsh.exe", [], { env, extendEnv: true });
+  if (command === "pwsh.exe" || /[\\/]Microsoft[\\/]WindowsApps[\\/]+pwsh\.exe$/i.test(command)) {
+    env.CODEX_POWERSHELL_PATH = windowsPowerShellPath(host);
+  }
+  return env;
 });
 
 export function buildCodexInitializeParams(): CodexSchema.V1InitializeParams {
@@ -632,7 +645,7 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
     : undefined;
   return {
-    ...codexAppServerEnvironment(input.environment),
+    ...(yield* codexAppServerEnvironment(input.environment)),
     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
   };
 });
